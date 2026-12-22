@@ -1,0 +1,345 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #090B10;
+    color: #F2F4F7;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #090B10;
+    color: #F2F4F7;
+    overflow-x: hidden;
+    min-height: 100vh;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Rich layered dark studio ambient backdrop */
+.studio-backdrop {
+  background:
+    radial-gradient(ellipse 68% 42% at 14% -4%, rgba(245, 165, 36, 0.11), transparent 62%),
+    radial-gradient(ellipse 58% 45% at 88% 12%, rgba(56, 82, 128, 0.16), transparent 64%),
+    radial-gradient(ellipse 55% 40% at 50% 100%, rgba(245, 165, 36, 0.05), transparent 65%),
+    linear-gradient(180deg, #090B10 0%, #0C0F16 48%, #090B10 100%);
+}
+
+/* Glassy studio surface card */
+.studio-card {
+  background: linear-gradient(180deg, rgba(22, 27, 36, 0.88) 0%, rgba(16, 20, 27, 0.9) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    0 14px 36px -18px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* GPU-friendly staggered entrance */
+@keyframes studioFadeUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.studio-enter {
+  animation: studioFadeUp 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.studio-delay-1 { animation-delay: 50ms; }
+.studio-delay-2 { animation-delay: 100ms; }
+.studio-delay-3 { animation-delay: 150ms; }
+.studio-delay-4 { animation-delay: 200ms; }
+.studio-delay-5 { animation-delay: 250ms; }
+
+/* Checkmark pop micro-interaction */
+@keyframes popIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.studio-pop {
+  animation: popIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Toast / notice slide-in */
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.studio-toast {
+  animation: toastIn 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Skeleton shimmer */
+@keyframes shimmerSlide {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.studio-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(30, 37, 49, 0.72);
+}
+
+.studio-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.08) 50%,
+    transparent 100%
+  );
+  animation: shimmerSlide 1.35s ease-in-out infinite;
+}
+
+/* Export progress shimmer overlay */
+.progress-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    transparent 100%
+  );
+  animation: shimmerSlide 1.15s linear infinite;
+}
+
+/* Gentle pulse glow for ready green download button */
+@keyframes readyPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.42), 0 10px 24px -10px rgba(74, 222, 128, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(74, 222, 128, 0), 0 12px 28px -8px rgba(74, 222, 128, 0.62);
+  }
+}
+
+.download-ready-pulse {
+  animation: readyPulse 2.4s ease-in-out infinite;
+}
+
+/* Custom studio range sliders (horizontal) */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  height: 36px;
+  width: 100%;
+  touch-action: pan-y;
+}
+
+input[type="range"].studio-slider:focus-visible {
+  outline: 2px solid #F5A524;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--slider-track, #242C38);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #E5E7EB 70%, #CBD5E1 100%);
+  border: 2.5px solid #F5A524;
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.55),
+    0 0 0 0 rgba(245, 165, 36, 0);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.16s ease, background 0.14s ease;
+}
+
+input[type="range"].studio-slider:hover::-webkit-slider-thumb,
+input[type="range"].studio-slider:active::-webkit-slider-thumb {
+  transform: scale(1.14);
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.6),
+    0 0 0 6px rgba(245, 165, 36, 0.22);
+}
+
+input[type="range"].studio-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--slider-track, #242C38);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  background: #F2F4F7;
+  border: 2.5px solid #F5A524;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.16s ease;
+}
+
+input[type="range"].studio-slider:hover::-moz-range-thumb,
+input[type="range"].studio-slider:active::-moz-range-thumb {
+  transform: scale(1.14);
+  box-shadow: 0 0 0 6px rgba(245, 165, 36, 0.22);
+}
+
+/* Custom vertical EQ faders */
+input[type="range"].eq-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  background: transparent;
+  cursor: pointer;
+  width: 34px;
+  height: 156px;
+  touch-action: none;
+}
+
+input[type="range"].eq-slider:focus-visible {
+  outline: 2px solid #F5A524;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+input[type="range"].eq-slider::-webkit-slider-runnable-track {
+  width: 5px;
+  height: 100%;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+input[type="range"].eq-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 13px;
+  margin-left: -7.5px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #FFFFFF 0%, #D1D5DB 100%);
+  border: 1.5px solid #F5A524;
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.65),
+    0 0 0 0 rgba(245, 165, 36, 0);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.16s ease;
+}
+
+input[type="range"].eq-slider:hover::-webkit-slider-thumb,
+input[type="range"].eq-slider:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 5px rgba(245, 165, 36, 0.24);
+}
+
+input[type="range"].eq-slider::-moz-range-track {
+  width: 5px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+input[type="range"].eq-slider::-moz-range-thumb {
+  width: 20px;
+  height: 13px;
+  border-radius: 4px;
+  background: #F2F4F7;
+  border: 1.5px solid #F5A524;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+}
+
+/* Tactile button lift/press */
+.studio-btn {
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.18s ease, color 0.15s ease;
+}
+.studio-btn:hover:not(:disabled) {
+  transform: translate3d(0, -1px, 0);
+}
+.studio-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+/* Subtle horizontal scrollbar for EQ / mobile presets */
+.studio-scroll::-webkit-scrollbar {
+  height: 5px;
+}
+.studio-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 9999px;
+}
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 165, 36, 0.45);
+}
+
+/* Hide scrollbars on snap preset carousel while preserving scrolling */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

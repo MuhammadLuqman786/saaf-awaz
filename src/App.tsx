@@ -1,0 +1,1433 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import {
+  FileAudio,
+  Loader2,
+  Pause,
+  Play,
+  Repeat,
+  RotateCcw,
+  ShieldCheck,
+  Square,
+  Trash2,
+  Upload,
+  Volume2,
+  WifiOff,
+} from 'lucide-react';
+import { AudioEngine } from './audio/AudioEngine';
+import {
+  detectSilenceRegions,
+  encodeMp3,
+  encodeWav,
+  formatBytes,
+  formatTime,
+} from './audio/dsp';
+import { CleanControls } from './components/CleanControls';
+import { EqCard } from './components/EqCard';
+import { ExportCard } from './components/ExportCard';
+import { GuideSection } from './components/GuideSection';
+import { LevelMeter } from './components/LevelMeter';
+import { LiveTimeReadout } from './components/LiveTimeReadout';
+import { MobilePlayerBar } from './components/MobilePlayerBar';
+import { MoreToolsSection, type MoreToolTab } from './components/MoreToolsSection';
+import { PresetGrid } from './components/PresetGrid';
+import { SpaceCard } from './components/SpaceCard';
+import { WaveformDisplay } from './components/WaveformDisplay';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import { TRANSLATIONS } from './i18n';
+import { DEFAULT_SETTINGS, EQ_PRESETS, PRESET_CONFIGS } from './presets';
+import {
+  clearBgMusic,
+  clearLastExport,
+  clearSourceAudio,
+  loadBgMusic,
+  loadCustomPresets,
+  loadLastExport,
+  loadPreferences,
+  loadSourceAudio,
+  readSettingsFromUrlHash,
+  saveBgMusic,
+  saveCustomPresets,
+  saveLastExport,
+  savePreferences,
+  saveSourceAudio,
+  type StoredPreferences,
+} from './storage/localStore';
+import type {
+  AudioFileMeta,
+  AudioSettings,
+  BatchItem,
+  BgMusicMeta,
+  CustomPreset,
+  EqPresetId,
+  ExportFormat,
+  ExportState,
+  Language,
+  LoudnessTarget,
+  MeterData,
+  PresetId,
+  ReadyExport,
+  SilenceRegion,
+} from './types';
+
+const IDLE_METER: MeterData = {
+  rmsDb: -60,
+  peakDb: -60,
+  lufsApprox: -60,
+  clipping: false,
+};
+
+const IDLE_EXPORT: ExportState = {
+  status: 'idle',
+  format: null,
+  progress: 0,
+  fileSizeBytes: null,
+  fileName: null,
+  errorMessage: null,
+};
+
+function sanitizeBaseName(name: string): string {
+  const withoutExt = name.replace(/\.[^/.]+$/, '');
+  const clean = withoutExt.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  return clean || 'saaf_awaz_audio';
+}
+
+export default function App() {
+  const initialPrefsRef = useRef<StoredPreferences | null>(null);
+  const hashLoadedRef = useRef<boolean>(false);
+  if (!initialPrefsRef.current) {
+    const stored = loadPreferences();
+    const hashSettings = readSettingsFromUrlHash();
+    if (hashSettings) {
+      hashLoadedRef.current = true;
+      initialPrefsRef.current = {
+        ...stored,
+        settings: hashSettings,
+        activePreset: 'custom',
+      };
+    } else {
+      initialPrefsRef.current = stored;
+    }
+  }
+  const initPrefs = initialPrefsRef.current;
+
+  const pwa = usePWAInstall();
+
+  const [lang, setLang] = useState<Language>(initPrefs.lang);
+  const [settings, setSettings] = useState<AudioSettings>(() => ({
+    ...initPrefs.settings,
+    eqBands: [...initPrefs.settings.eqBands],
+  }));
+  const [activePreset, setActivePreset] = useState<PresetId>(initPrefs.activePreset);
+  const [fileMeta, setFileMeta] = useState<AudioFileMeta | null>(null);
+  const [peaks, setPeaks] = useState<Float32Array>(() => new Float32Array(0));
+  const [bufferVersion, setBufferVersion] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [staticTime, setStaticTime] = useState(0);
+  const [loop, setLoop] = useState(initPrefs.loop);
+  const [bypass, setBypass] = useState(initPrefs.bypass);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<boolean>(false);
+  const [isCheckingStorage, setIsCheckingStorage] = useState<boolean>(true);
+  const [isDecodingBackground, setIsDecodingBackground] = useState<boolean>(false);
+  const [fileRestored, setFileRestored] = useState<boolean>(false);
+  const [exportState, setExportState] = useState<ExportState>(IDLE_EXPORT);
+  const [readyExport, setReadyExport] = useState<ReadyExport | null>(null);
+
+  // More Tools state
+  const [moreToolTab, setMoreToolTab] = useState<MoreToolTab>('silence');
+  const [bgMusicMeta, setBgMusicMeta] = useState<BgMusicMeta | null>(null);
+  const [bgMusicError, setBgMusicError] = useState<string | null>(null);
+  const [customPresets, setCustomPresets] = useState<CustomPreset[]>(() => loadCustomPresets());
+  const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
+  const [batchFormat, setBatchFormat] = useState<ExportFormat>('mp3');
+  const [batchProcessing, setBatchProcessing] = useState<boolean>(false);
+
+  const engineRef = useRef<AudioEngine | null>(null);
+  const settingsRef = useRef<AudioSettings>(settings);
+  const prefsRef = useRef<StoredPreferences>(initPrefs);
+  const persistTimerRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const downloadUrlRef = useRef<string | null>(null);
+  const batchUrlsRef = useRef<string[]>([]);
+  const fileLoadGenRef = useRef<number>(0);
+
+  settingsRef.current = settings;
+  prefsRef.current = { lang, settings, activePreset, bypass, loop };
+
+  const t = TRANSLATIONS[lang];
+
+  // Stable zero-rerender getter callbacks for canvas Waveform, LevelMeter, and LiveTimeReadout
+  const getCurrentTime = useCallback(() => engineRef.current?.getCurrentTime() ?? 0, []);
+  const getMeterData = useCallback(() => engineRef.current?.getMeterData() ?? IDLE_METER, []);
+
+  // Initialize engine once and restore cached metadata/waveform immediately, then decode in background
+  useEffect(() => {
+    const engine = new AudioEngine();
+    engine.applySettings(settingsRef.current);
+    engine.setLoop(prefsRef.current.loop);
+    engine.setBypass(prefsRef.current.bypass);
+    engineRef.current = engine;
+
+    let cancelled = false;
+    const restoreGen = fileLoadGenRef.current;
+
+    if (hashLoadedRef.current) {
+      setNotice(TRANSLATIONS[prefsRef.current.lang].hashPresetLoaded);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = window.setTimeout(() => setNotice(null), 4000);
+    }
+
+    (async () => {
+      try {
+        const [savedSource, savedExport, savedBgMusic] = await Promise.all([
+          loadSourceAudio(),
+          loadLastExport(),
+          loadBgMusic(),
+        ]);
+
+        if (cancelled) return;
+
+        // Restore persisted background music in background (never blocks UI)
+        if (savedBgMusic) {
+          void (async () => {
+            try {
+              const musicDur = await engine.loadBgMusicBlob(savedBgMusic.blob, false);
+              if (!cancelled) {
+                setBgMusicMeta({
+                  name: savedBgMusic.name,
+                  duration: musicDur,
+                  sizeBytes: savedBgMusic.sizeBytes || savedBgMusic.blob.size,
+                });
+              }
+            } catch {
+              if (!cancelled) {
+                await clearBgMusic();
+              }
+            }
+          })();
+        }
+
+        // Restore last exported WAV/MP3 download link so it survives preview reloads
+        if (savedExport) {
+          const mimeType: 'audio/wav' | 'audio/mpeg' =
+            savedExport.format === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+          const restoredBlob = savedExport.blob.type === mimeType
+            ? savedExport.blob
+            : new Blob([savedExport.blob], { type: mimeType });
+          const url = URL.createObjectURL(restoredBlob);
+          if (downloadUrlRef.current) {
+            URL.revokeObjectURL(downloadUrlRef.current);
+          }
+          downloadUrlRef.current = url;
+          setReadyExport({
+            format: savedExport.format,
+            mimeType,
+            blob: restoredBlob,
+            url,
+            fileName: savedExport.fileName,
+            fileSizeBytes: savedExport.fileSizeBytes || restoredBlob.size,
+          });
+          setExportState({
+            status: 'done',
+            format: savedExport.format,
+            progress: 100,
+            fileSizeBytes: savedExport.fileSizeBytes || restoredBlob.size,
+            fileName: savedExport.fileName,
+            errorMessage: null,
+          });
+        }
+
+        // Fast cached restore: show filename/duration/peaks instantly, decode AudioBuffer in background
+        if (savedSource && fileLoadGenRef.current === restoreGen) {
+          const hasCachedPreview =
+            Array.isArray(savedSource.peaks) &&
+            savedSource.peaks.length > 0 &&
+            typeof savedSource.duration === 'number';
+
+          if (hasCachedPreview) {
+            setFileMeta({
+              name: savedSource.name,
+              duration: savedSource.duration!,
+              sampleRate: savedSource.sampleRate ?? 44100,
+              channels: savedSource.channels ?? 1,
+              sizeBytes: savedSource.sizeBytes || savedSource.blob.size,
+              isSample: savedSource.isSample ?? false,
+            });
+            setPeaks(new Float32Array(savedSource.peaks!));
+            setFileRestored(true);
+            setIsCheckingStorage(false);
+          }
+
+          setIsDecodingBackground(true);
+          try {
+            const result = await engine.loadBlob(savedSource.blob, savedSource.name, {
+              sizeBytes: savedSource.sizeBytes || savedSource.blob.size,
+              isSample: savedSource.isSample ?? false,
+              resume: false,
+            });
+            if (!cancelled && fileLoadGenRef.current === restoreGen) {
+              setFileMeta(result.meta);
+              setPeaks(result.peaks);
+              setBufferVersion((v) => v + 1);
+              setStaticTime(0);
+              setFileRestored(true);
+
+              // Backfill cached peaks for older saved files so subsequent reloads are instant
+              if (!hasCachedPreview) {
+                void saveSourceAudio({
+                  ...savedSource,
+                  peaks: Array.from(result.peaks),
+                  duration: result.meta.duration,
+                  sampleRate: result.meta.sampleRate,
+                  channels: result.meta.channels,
+                });
+              }
+            }
+          } catch {
+            if (!cancelled && fileLoadGenRef.current === restoreGen) {
+              setFileMeta(null);
+              setPeaks(new Float32Array(0));
+              setFileRestored(false);
+              await clearSourceAudio();
+            }
+          } finally {
+            if (!cancelled) {
+              setIsDecodingBackground(false);
+              setIsCheckingStorage(false);
+            }
+          }
+        } else {
+          setIsCheckingStorage(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setIsCheckingStorage(false);
+          setIsDecodingBackground(false);
+        }
+      }
+    })();
+
+    const flushPrefs = () => {
+      if (persistTimerRef.current !== null) {
+        window.clearTimeout(persistTimerRef.current);
+        persistTimerRef.current = null;
+      }
+      savePreferences(prefsRef.current);
+    };
+    window.addEventListener('pagehide', flushPrefs);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('pagehide', flushPrefs);
+      flushPrefs();
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+        downloadUrlRef.current = null;
+      }
+      for (const u of batchUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+      batchUrlsRef.current = [];
+      engine.dispose();
+    };
+  }, []);
+
+  // Push live audio params and debounce only localStorage writes (200ms) for silky slider drags
+  useEffect(() => {
+    engineRef.current?.applySettings(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    engineRef.current?.setLoop(loop);
+  }, [loop]);
+
+  useEffect(() => {
+    engineRef.current?.setBypass(bypass);
+  }, [bypass]);
+
+  useEffect(() => {
+    if (persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+    }
+    persistTimerRef.current = window.setTimeout(() => {
+      persistTimerRef.current = null;
+      savePreferences(prefsRef.current);
+    }, 200);
+  }, [lang, settings, activePreset, bypass, loop]);
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), 2800);
+  }, []);
+
+  const handlePlaybackEnded = useCallback(() => {
+    setIsPlaying(false);
+    setStaticTime(0);
+  }, []);
+
+  const clearReadyExport = useCallback(() => {
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current);
+      downloadUrlRef.current = null;
+    }
+    setReadyExport(null);
+    setExportState(IDLE_EXPORT);
+    void clearLastExport();
+  }, []);
+
+  const handleLoadFile = useCallback(async (file: File) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    fileLoadGenRef.current += 1;
+    setIsCheckingStorage(false);
+    setIsDecodingBackground(true);
+    setLoadError(null);
+    setFileRestored(false);
+    clearReadyExport();
+    try {
+      const result = await engine.loadFile(file);
+      setFileMeta(result.meta);
+      setPeaks(result.peaks);
+      setBufferVersion((v) => v + 1);
+      setIsPlaying(false);
+      setStaticTime(0);
+      setBypass(false);
+      setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
+
+      // Save original file + cached peaks/metadata to IndexedDB for instant reload restore
+      const saved = await saveSourceAudio({
+        blob: file,
+        name: file.name,
+        type: file.type || 'audio/wav',
+        sizeBytes: file.size,
+        isSample: false,
+        savedAt: Date.now(),
+        peaks: Array.from(result.peaks),
+        duration: result.meta.duration,
+        sampleRate: result.meta.sampleRate,
+        channels: result.meta.channels,
+      });
+      setStorageWarning(!saved);
+    } catch {
+      setLoadError(TRANSLATIONS[lang].decodingError);
+    } finally {
+      setIsDecodingBackground(false);
+    }
+  }, [lang, clearReadyExport]);
+
+  const handleRemoveFile = useCallback(async () => {
+    const engine = engineRef.current;
+    fileLoadGenRef.current += 1;
+    setIsCheckingStorage(false);
+    setIsDecodingBackground(false);
+    setLoadError(null);
+    setFileRestored(false);
+    setIsPlaying(false);
+    setStaticTime(0);
+    setFileMeta(null);
+    setPeaks(new Float32Array(0));
+    setBufferVersion((v) => v + 1);
+    setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
+    engine?.clearBuffer();
+    clearReadyExport();
+    await clearSourceAudio();
+    setStorageWarning(false);
+  }, [clearReadyExport]);
+
+  const handleLoadSample = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    fileLoadGenRef.current += 1;
+    setIsCheckingStorage(false);
+    setIsDecodingBackground(false);
+    setLoadError(null);
+    setFileRestored(false);
+    clearReadyExport();
+    try {
+      const label = TRANSLATIONS[lang].sampleVoiceLoaded;
+      const result = await engine.loadSampleVoice(label);
+      setFileMeta(result.meta);
+      setPeaks(result.peaks);
+      setBufferVersion((v) => v + 1);
+      setStaticTime(0);
+      setBypass(false);
+      setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
+      void clearSourceAudio();
+      if (activePreset === 'custom' && settingsRef.current.noiseClean === 0 && settingsRef.current.compressor === 0) {
+        const starter = PRESET_CONFIGS.youtube;
+        const cloned = { ...starter, eqBands: [...starter.eqBands], trimStart: 0, trimEnd: 0 };
+        setSettings(cloned);
+        setActivePreset('youtube');
+        engine.applySettings(cloned);
+      }
+      await engine.play(handlePlaybackEnded);
+      setIsPlaying(true);
+    } catch {
+      setLoadError(TRANSLATIONS[lang].decodingError);
+    }
+  }, [lang, activePreset, handlePlaybackEnded, clearReadyExport]);
+
+  const handleTogglePlay = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || !engine.hasBuffer()) return;
+    if (engine.getIsPlaying()) {
+      engine.pause();
+      setIsPlaying(false);
+      setStaticTime(engine.getCurrentTime());
+    } else {
+      await engine.play(handlePlaybackEnded);
+      setIsPlaying(true);
+    }
+  }, [handlePlaybackEnded]);
+
+  const handleStop = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.stop();
+    setIsPlaying(false);
+    setStaticTime(0);
+  }, []);
+
+  const handleSeek = useCallback(async (seconds: number) => {
+    const engine = engineRef.current;
+    if (!engine || !engine.hasBuffer()) return;
+    setStaticTime(seconds);
+    await engine.seek(seconds, handlePlaybackEnded);
+  }, [handlePlaybackEnded]);
+
+  const handleToggleBypass = useCallback(() => {
+    setBypass((v) => !v);
+  }, []);
+
+  // Spacebar toggles play/pause when not typing or focusing controls
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || !fileMeta || isDecodingBackground) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'A') {
+        return;
+      }
+      e.preventDefault();
+      void handleTogglePlay();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fileMeta, isDecodingBackground, handleTogglePlay]);
+
+  const handleSelectPreset = useCallback((id: Exclude<PresetId, 'custom'>) => {
+    const preset = PRESET_CONFIGS[id];
+    setSettings((prev) => {
+      const next: AudioSettings = {
+        ...preset,
+        eqBands: [...preset.eqBands],
+        // Keep user's active trim, silence toggle, BG music level, and speed/pitch preferences intact
+        trimStart: prev.trimStart,
+        trimEnd: prev.trimEnd,
+        silenceRemove: prev.silenceRemove,
+        silenceSensitivity: prev.silenceSensitivity,
+        bgMusicVolume: prev.bgMusicVolume,
+        bgDucking: prev.bgDucking,
+        bgDuckAmount: prev.bgDuckAmount,
+        speed: prev.speed,
+        pitchSemitones: prev.pitchSemitones,
+      };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+    setActivePreset(id);
+    setBypass(false);
+  }, []);
+
+  const handleSettingChange = useCallback(<K extends keyof AudioSettings>(key: K, value: AudioSettings[K]) => {
+    setSettings((prev) => {
+      const next = { ...prev, [key]: value };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+    const nonPresetKeys: Array<keyof AudioSettings> = [
+      'loudnessTarget',
+      'trimStart',
+      'trimEnd',
+      'silenceRemove',
+      'silenceSensitivity',
+      'bgMusicVolume',
+      'bgDucking',
+      'bgDuckAmount',
+      'speed',
+      'pitchSemitones',
+    ];
+    if (!nonPresetKeys.includes(key)) {
+      setActivePreset('custom');
+    }
+  }, []);
+
+  const handleChangeLoudness = useCallback((val: LoudnessTarget) => {
+    handleSettingChange('loudnessTarget', val);
+  }, [handleSettingChange]);
+
+  const handleSelectEqPreset = useCallback((preset: Exclude<EqPresetId, 'custom'>) => {
+    setSettings((prev) => {
+      const next = {
+        ...prev,
+        eqPreset: preset,
+        eqBands: [...EQ_PRESETS[preset]],
+      };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+    setActivePreset('custom');
+  }, []);
+
+  const handleEqBandChange = useCallback((index: number, value: number) => {
+    setSettings((prev) => {
+      const nextBands = [...prev.eqBands];
+      nextBands[index] = value;
+      const next = {
+        ...prev,
+        eqPreset: 'custom' as EqPresetId,
+        eqBands: nextBands,
+      };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+    setActivePreset('custom');
+  }, []);
+
+  const handleReset = useCallback(() => {
+    const next = {
+      ...DEFAULT_SETTINGS,
+      eqBands: [...DEFAULT_SETTINGS.eqBands],
+    };
+    engineRef.current?.applySettings(next);
+    setSettings(next);
+    setActivePreset('custom');
+    setBypass(false);
+    showNotice(TRANSLATIONS[lang].resetConfirm);
+  }, [showNotice, lang]);
+
+  const handleExport = useCallback(async (format: ExportFormat) => {
+    const engine = engineRef.current;
+    if (!engine || !fileMeta || !engine.hasBuffer()) return;
+
+    const currentSettings = settingsRef.current;
+    const labels = TRANSLATIONS[lang];
+
+    setExportState({
+      status: 'rendering',
+      format,
+      progress: 6,
+      fileSizeBytes: null,
+      fileName: null,
+      errorMessage: null,
+    });
+
+    try {
+      const rendered = await engine.renderOffline(currentSettings, (pct) => {
+        setExportState((prev) => ({
+          ...prev,
+          progress: format === 'mp3' ? Math.round(pct * 0.5) : pct,
+        }));
+      });
+
+      const base = sanitizeBaseName(fileMeta.name);
+      const outName = `${base}_saaf_awaz_${Math.abs(currentSettings.loudnessTarget)}lufs.${format}`;
+      const mimeType: 'audio/wav' | 'audio/mpeg' = format === 'wav' ? 'audio/wav' : 'audio/mpeg';
+      let blob: Blob;
+
+      if (format === 'wav') {
+        blob = encodeWav(rendered);
+      } else {
+        setExportState((prev) => ({ ...prev, status: 'encoding', progress: 52 }));
+        try {
+          blob = await encodeMp3(rendered, (pct) => {
+            setExportState((prev) => ({
+              ...prev,
+              progress: 50 + Math.round(pct * 0.5),
+            }));
+          });
+        } catch {
+          setExportState({
+            status: 'error',
+            format: 'mp3',
+            progress: 0,
+            fileSizeBytes: null,
+            fileName: null,
+            errorMessage: labels.mp3ErrorFallback,
+          });
+          return;
+        }
+      }
+
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+      }
+      const normalizedBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
+      const url = URL.createObjectURL(normalizedBlob);
+      downloadUrlRef.current = url;
+
+      setReadyExport({
+        format,
+        mimeType,
+        blob: normalizedBlob,
+        url,
+        fileName: outName,
+        fileSizeBytes: normalizedBlob.size,
+      });
+
+      setExportState({
+        status: 'done',
+        format,
+        progress: 100,
+        fileSizeBytes: normalizedBlob.size,
+        fileName: outName,
+        errorMessage: null,
+      });
+
+      // Persist exported Blob in IndexedDB so the green download link survives preview reloads
+      const savedExport = await saveLastExport({
+        blob: normalizedBlob,
+        format,
+        mimeType,
+        fileName: outName,
+        fileSizeBytes: normalizedBlob.size,
+        savedAt: Date.now(),
+      });
+      if (!savedExport) {
+        setStorageWarning(true);
+      }
+
+      // Attempt automatic download once; persistent <a> link stays visible regardless
+      try {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = outName;
+        a.type = mimeType;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch {
+        // Ignore auto-click blocks; real <a> link is shown to the user
+      }
+    } catch {
+      setExportState({
+        status: 'error',
+        format,
+        progress: 0,
+        fileSizeBytes: null,
+        fileName: null,
+        errorMessage: format === 'mp3' ? labels.mp3ErrorFallback : labels.wavErrorFallback,
+      });
+    }
+  }, [fileMeta, lang]);
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDraggingFile(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void handleLoadFile(file);
+    }
+  };
+
+  // Background Music handlers
+  const handleLoadBgMusic = useCallback(async (file: File) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setBgMusicError(null);
+    try {
+      const musicDur = await engine.loadBgMusicBlob(file, true);
+      setBgMusicMeta({ name: file.name, duration: musicDur, sizeBytes: file.size });
+      if (settingsRef.current.bgMusicVolume <= 0) {
+        handleSettingChange('bgMusicVolume', 20);
+      }
+      await saveBgMusic({
+        blob: file,
+        name: file.name,
+        type: file.type || 'audio/mpeg',
+        sizeBytes: file.size,
+        duration: musicDur,
+        savedAt: Date.now(),
+      });
+    } catch {
+      setBgMusicError(TRANSLATIONS[lang].bgMusicError);
+    }
+  }, [lang, handleSettingChange]);
+
+  const handleRemoveBgMusic = useCallback(async () => {
+    engineRef.current?.clearBgMusic();
+    setBgMusicMeta(null);
+    setBgMusicError(null);
+    await clearBgMusic();
+  }, []);
+
+  // Custom Presets handlers
+  const handleSaveCustomPreset = useCallback((name: string) => {
+    const current = settingsRef.current;
+    const item: CustomPreset = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      settings: {
+        ...current,
+        eqBands: [...current.eqBands],
+        trimStart: 0,
+        trimEnd: 0,
+      },
+      createdAt: Date.now(),
+    };
+    setCustomPresets((prev) => {
+      const next = [item, ...prev].slice(0, 24);
+      saveCustomPresets(next);
+      return next;
+    });
+    showNotice(TRANSLATIONS[lang].presetSavedMsg);
+  }, [lang, showNotice]);
+
+  const handleLoadCustomPreset = useCallback((preset: CustomPreset) => {
+    setSettings((prev) => {
+      const next: AudioSettings = {
+        ...preset.settings,
+        eqBands: [...preset.settings.eqBands],
+        trimStart: prev.trimStart,
+        trimEnd: prev.trimEnd,
+      };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+    setActivePreset('custom');
+    setBypass(false);
+    showNotice(TRANSLATIONS[lang].presetLoadedMsg);
+  }, [lang, showNotice]);
+
+  const handleDeleteCustomPreset = useCallback((id: string) => {
+    setCustomPresets((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveCustomPresets(next);
+      return next;
+    });
+  }, []);
+
+  // Batch Export handlers
+  const handleAddBatchFiles = useCallback((fileList: FileList) => {
+    const additions: BatchItem[] = Array.from(fileList).map((file, idx) => ({
+      id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      name: file.name,
+      sizeBytes: file.size,
+      status: 'queued',
+      progress: 0,
+    }));
+    setBatchItems((prev) => [...prev, ...additions]);
+  }, []);
+
+  const handleClearBatch = useCallback(() => {
+    for (const u of batchUrlsRef.current) {
+      URL.revokeObjectURL(u);
+    }
+    batchUrlsRef.current = [];
+    setBatchItems([]);
+  }, []);
+
+  const handleStartBatch = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || batchProcessing || batchItems.length === 0) return;
+
+    const fmt = batchFormat;
+    const mimeType: 'audio/wav' | 'audio/mpeg' = fmt === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    const currentSettings = settingsRef.current;
+    const labels = TRANSLATIONS[lang];
+
+    setBatchProcessing(true);
+    try {
+      for (const item of batchItems) {
+        if (item.status === 'done') continue;
+        setBatchItems((prev) =>
+          prev.map((row) =>
+            row.id === item.id ? { ...row, status: 'processing', progress: 5, errorMessage: undefined } : row,
+          ),
+        );
+        try {
+          const rendered = await engine.renderBatchFile(item.file, currentSettings, (pct) => {
+            const mapped = fmt === 'mp3' ? Math.round(pct * 0.5) : pct;
+            setBatchItems((prev) =>
+              prev.map((row) => (row.id === item.id ? { ...row, progress: mapped } : row)),
+            );
+          });
+
+          const blob = fmt === 'wav'
+            ? encodeWav(rendered)
+            : await encodeMp3(rendered, (pct) => {
+                setBatchItems((prev) =>
+                  prev.map((row) =>
+                    row.id === item.id ? { ...row, progress: 50 + Math.round(pct * 0.5) } : row,
+                  ),
+                );
+              });
+
+          const normalizedBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
+          const url = URL.createObjectURL(normalizedBlob);
+          batchUrlsRef.current.push(url);
+          const outName = `${sanitizeBaseName(item.name)}_saaf_awaz_${Math.abs(currentSettings.loudnessTarget)}lufs.${fmt}`;
+
+          setBatchItems((prev) =>
+            prev.map((row) =>
+              row.id === item.id
+                ? {
+                    ...row,
+                    status: 'done',
+                    progress: 100,
+                    downloadUrl: url,
+                    outName,
+                    outSizeBytes: normalizedBlob.size,
+                    mimeType,
+                  }
+                : row,
+            ),
+          );
+        } catch {
+          setBatchItems((prev) =>
+            prev.map((row) =>
+              row.id === item.id
+                ? { ...row, status: 'error', progress: 0, errorMessage: labels.batchErrorDecode }
+                : row,
+            ),
+          );
+        }
+        // Yield briefly between files so UI stays silky responsive
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    } finally {
+      setBatchProcessing(false);
+    }
+  }, [batchItems, batchFormat, batchProcessing, lang]);
+
+  const hasAudio = fileMeta !== null;
+  const audioReady = hasAudio && !isDecodingBackground;
+
+  // Compute silence regions lazily only when needed so initial file load stays instant
+  const silenceRegions = useMemo<SilenceRegion[]>(() => {
+    if (!audioReady || (!settings.silenceRemove && moreToolTab !== 'silence')) {
+      return [];
+    }
+    const buf = engineRef.current?.getBuffer();
+    if (!buf) return [];
+    return detectSilenceRegions(buf, settings.trimStart, settings.trimEnd, settings.silenceSensitivity);
+    // bufferVersion triggers recompute whenever a new AudioBuffer finishes decoding
+  }, [
+    audioReady,
+    bufferVersion,
+    moreToolTab,
+    settings.silenceRemove,
+    settings.silenceSensitivity,
+    settings.trimStart,
+    settings.trimEnd,
+  ]);
+
+  return (
+    <div className="min-h-screen studio-backdrop text-[#F2F4F7] flex flex-col">
+      {/* Top Bar: strictly 3 zones, crisp single line */}
+      <header className="w-full border-b border-white/[0.07] bg-[#0A0D13]/75 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#top"
+            className="font-display text-xl sm:text-2xl font-bold tracking-tight text-[#F2F4F7] whitespace-nowrap shrink-0 hover:text-[#FCD34D] transition-colors"
+          >
+            {t.brand}
+          </a>
+
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-[#98A2B3]">
+            <a href="#presets" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navPresets}
+            </a>
+            <a href="#clean" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navClean}
+            </a>
+            <a href="#eq" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navEq}
+            </a>
+            <a href="#space" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navSpace}
+            </a>
+            <a href="#export" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navExport}
+            </a>
+            <a href="#more-tools" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navMore}
+            </a>
+            <a href="#guide" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
+              {t.navGuide}
+            </a>
+          </nav>
+
+          {/* Smooth sliding pill language toggle (English first) */}
+          <div className="relative grid grid-cols-2 p-1 rounded-xl bg-white/[0.05] border border-white/[0.09] shrink-0 w-[196px] sm:w-[214px]">
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-gradient-to-r from-[#F5A524] to-[#FBBF24] shadow-[0_4px_14px_-4px_rgba(245,165,36,0.75)] transition-transform duration-200 ease-out ${
+                lang === 'roman' ? 'translate-x-full' : 'translate-x-0'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={() => setLang('en')}
+              className={`relative z-10 px-2 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer min-h-[32px] ${
+                lang === 'en' ? 'text-[#090B10]' : 'text-[#A5B1C2] hover:text-[#F2F4F7]'
+              }`}
+            >
+              {t.langEnglish}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLang('roman')}
+              className={`relative z-10 px-2 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer min-h-[32px] ${
+                lang === 'roman' ? 'text-[#090B10]' : 'text-[#A5B1C2] hover:text-[#F2F4F7]'
+              }`}
+            >
+              {t.langRoman}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main
+        id="top"
+        className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-28 lg:pb-14 flex flex-col gap-7 sm:gap-9"
+      >
+        {/* Hero Intro + Privacy Note */}
+        <div className="studio-enter flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="max-w-3xl">
+            <p className="text-xs sm:text-sm font-medium text-[#F5A524] mb-1.5 tracking-wide">
+              {t.brandSubtitle}
+            </p>
+            <h1 className="text-[clamp(1.85rem,3.6vw,2.75rem)] font-display font-bold leading-[1.08] tracking-tight text-transparent bg-clip-text bg-gradient-to-br from-[#FFFFFF] via-[#F2F4F7] to-[#B7C2D4] [text-wrap:balance]">
+              {t.tagline}
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-3 text-xs sm:text-sm text-[#A5B1C2]">
+              <ShieldCheck className="w-4 h-4 text-[#F5A524] shrink-0" />
+              {t.trustPoints.map((point, idx) => (
+                <span key={point} className="flex items-center gap-2.5">
+                  <span>{point}</span>
+                  {idx < t.trustPoints.length - 1 && (
+                    <span aria-hidden="true" className="text-[#4B5563]">·</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleLoadSample}
+              className="studio-btn min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-semibold bg-white/[0.06] hover:bg-white/[0.11] text-[#F2F4F7] border border-white/[0.12] flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Volume2 className="w-4 h-4 text-[#F5A524]" />
+              <span>{t.sampleVoiceBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleReset}
+              className="studio-btn min-h-[48px] px-4 py-2.5 rounded-xl text-sm font-medium bg-white/[0.03] hover:bg-white/[0.08] text-[#D0D5DD] border border-white/[0.08] flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>{t.reset}</span>
+            </button>
+          </div>
+        </div>
+
+        {!pwa.isOnline && (
+          <div className="rounded-xl bg-[#271E10]/85 border border-[#6B501C] px-4 py-2.5 text-xs text-[#FCD34D] flex items-center gap-2">
+            <WifiOff className="w-4 h-4 shrink-0" />
+            <span>{t.offlineBanner}</span>
+          </div>
+        )}
+
+        {notice && (
+          <div
+            role="status"
+            className="studio-toast rounded-xl bg-[#271E10]/90 border border-[#F5A524]/55 px-4 py-2.5 text-sm text-[#FDE68A] backdrop-blur-md"
+          >
+            {notice}
+          </div>
+        )}
+
+        {/* Hidden file input supporting MP3/WAV/M4A/OGG */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".mp3,.wav,.m4a,.ogg,audio/*"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleLoadFile(f);
+            e.target.value = '';
+          }}
+        />
+
+        {/* Primary Audio Deck */}
+        <section
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={`studio-enter studio-delay-1 rounded-2xl p-5 sm:p-6 transition-all duration-200 flex flex-col gap-5 ${
+            isDraggingFile
+              ? 'bg-[#261E11]/95 border border-[#F5A524] shadow-[0_0_0_2px_rgba(245,165,36,0.35),0_16px_40px_-14px_rgba(245,165,36,0.3)]'
+              : 'studio-card'
+          }`}
+        >
+          {/* File header / skeleton / empty upload prompt */}
+          {isCheckingStorage && !hasAudio ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-1">
+              <div className="flex items-center gap-3 flex-1 min-w-0">
+                <div className="w-11 h-11 rounded-xl studio-shimmer shrink-0" />
+                <div className="flex flex-col gap-2 flex-1 max-w-sm">
+                  <div className="h-4 w-3/4 rounded studio-shimmer" />
+                  <div className="h-3 w-1/2 rounded studio-shimmer" />
+                </div>
+              </div>
+              <div className="h-11 w-36 rounded-xl studio-shimmer shrink-0" />
+            </div>
+          ) : !hasAudio ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 py-2">
+              <div className="max-w-xl">
+                <h2 className="text-lg sm:text-xl font-display font-semibold text-[#F2F4F7]">
+                  {t.noFileTitle}
+                </h2>
+                <p className="text-sm text-[#98A2B3] mt-1 leading-relaxed">{t.noFileBody}</p>
+                <p className="text-xs text-[#738096] mt-2">
+                  {t.dropHint} · {t.formatsSupported}
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="studio-btn min-h-[54px] px-6 py-3 rounded-xl font-semibold text-sm sm:text-base bg-gradient-to-r from-[#F5A524] to-[#FBBF24] hover:from-[#FBBF24] hover:to-[#FCD34D] text-[#090B10] shadow-[0_12px_28px_-10px_rgba(245,165,36,0.65)] flex items-center justify-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-5 h-5" />
+                  <span>{t.openAudio}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#F5A524]/25 to-[#F5A524]/8 border border-[#F5A524]/35 flex items-center justify-center text-[#F5A524] shrink-0">
+                  {isDecodingBackground ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : (
+                    <FileAudio className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-base font-semibold text-[#F2F4F7] truncate">
+                    {fileMeta.name}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-mono tabular-nums text-[#98A2B3] mt-0.5">
+                    <span>{t.durationLabel}: {formatTime(fileMeta.duration)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{t.sampleRateLabel}: {(fileMeta.sampleRate / 1000).toFixed(1)} kHz</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{fileMeta.channels > 1 ? t.stereo : t.mono}</span>
+                    {fileMeta.sizeBytes ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatBytes(fileMeta.sizeBytes)}</span>
+                      </>
+                    ) : null}
+                  </div>
+                  {isDecodingBackground ? (
+                    <div className="text-xs text-[#FCD34D] mt-1">{t.backgroundDecoding}</div>
+                  ) : fileRestored ? (
+                    <div className="text-xs text-[#F5A524] mt-1">{t.restoredFileNote}</div>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="studio-btn min-h-[46px] px-4 py-2 rounded-xl text-sm font-medium bg-white/[0.06] hover:bg-white/[0.11] text-[#E4E7EC] border border-white/[0.1] flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>{t.changeAudio}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRemoveFile}
+                  className="studio-btn min-h-[46px] px-3.5 py-2 rounded-xl text-sm font-medium bg-[#221417]/80 hover:bg-[#311B20] text-[#FCA5A5] border border-[#5B2932] flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>{t.removeFileBtn}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {storageWarning && (
+            <div className="studio-toast rounded-xl bg-[#271E10]/90 border border-[#6B501C] px-4 py-2.5 text-xs text-[#FCD34D]">
+              {t.storageWarning}
+            </div>
+          )}
+
+          {loadError && (
+            <div className="studio-toast rounded-xl bg-[#221216]/95 border border-[#5E2832] px-4 py-3 text-sm text-[#FCA5A5]">
+              {loadError}
+            </div>
+          )}
+
+          {/* 60fps Canvas Waveform with hover scrub preview + trim/silence overlays */}
+          <WaveformDisplay
+            peaks={peaks}
+            duration={fileMeta?.duration ?? 0}
+            staticTime={staticTime}
+            isPlaying={isPlaying}
+            bypass={bypass}
+            hasAudio={hasAudio}
+            isLoading={isCheckingStorage}
+            seekHint={t.seekHint}
+            trimStart={settings.trimStart}
+            trimEnd={settings.trimEnd}
+            silenceRegions={silenceRegions}
+            silenceRemove={settings.silenceRemove}
+            getCurrentTime={getCurrentTime}
+            onSeek={handleSeek}
+          />
+
+          {/* Transport Bar + Animated Sliding Before/After Switch */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={!audioReady}
+                onClick={handleTogglePlay}
+                className="studio-btn min-h-[50px] min-w-[132px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#F5A524] to-[#FBBF24] hover:from-[#FBBF24] hover:to-[#FCD34D] text-[#090B10] shadow-[0_10px_24px_-10px_rgba(245,165,36,0.7)] font-semibold text-sm sm:text-base flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                {isPlaying ? (
+                  <>
+                    <Pause className="w-5 h-5 fill-current" />
+                    <span>{t.pause}</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-5 h-5 fill-current" />
+                    <span>{t.play}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={!audioReady}
+                onClick={handleStop}
+                aria-label={t.stop}
+                className="studio-btn min-h-[50px] min-w-[50px] px-3.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-[#E4E7EC] border border-white/[0.1] flex items-center justify-center gap-1.5 text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Square className="w-4 h-4 fill-current" />
+                <span className="hidden sm:inline">{t.stop}</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={loop}
+                onClick={() => setLoop((v) => !v)}
+                className={`studio-btn min-h-[50px] px-3.5 rounded-xl border flex items-center justify-center gap-1.5 text-sm font-medium cursor-pointer ${
+                  loop
+                    ? 'bg-[#261E11] text-[#F5A524] border-[#F5A524]/80 shadow-[0_0_16px_-6px_rgba(245,165,36,0.7)]'
+                    : 'bg-white/[0.05] text-[#D0D5DD] border-white/[0.1] hover:bg-white/[0.1]'
+                }`}
+              >
+                <Repeat className="w-4 h-4" />
+                <span>{t.loop}</span>
+              </button>
+
+              <LiveTimeReadout
+                isPlaying={isPlaying}
+                staticTime={staticTime}
+                duration={fileMeta?.duration ?? 0}
+                getCurrentTime={getCurrentTime}
+                className="px-2 text-sm sm:text-base text-[#E4E7EC]"
+              />
+            </div>
+
+            {/* Smooth sliding Before / After switch */}
+            <div className="flex flex-col sm:items-end gap-1.5">
+              <div
+                className="relative grid grid-cols-2 p-1 rounded-xl bg-[#080A0F]/90 border border-white/[0.09] w-full sm:w-[292px]"
+                role="group"
+                aria-label={t.beforeAfterLabel}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg transition-all duration-200 ease-out ${
+                    bypass
+                      ? 'translate-x-0 bg-[#3B4657] shadow-[0_4px_12px_-4px_rgba(0,0,0,0.65)]'
+                      : 'translate-x-full bg-gradient-to-r from-[#F5A524] to-[#FBBF24] shadow-[0_6px_18px_-4px_rgba(245,165,36,0.7)]'
+                  }`}
+                />
+                <button
+                  type="button"
+                  aria-pressed={bypass}
+                  onClick={() => setBypass(true)}
+                  className={`relative z-10 min-h-[42px] px-3 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    bypass ? 'text-[#F8FAFC]' : 'text-[#98A2B3] hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {t.originalLabel}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!bypass}
+                  onClick={() => setBypass(false)}
+                  className={`relative z-10 min-h-[42px] px-3 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    !bypass ? 'text-[#090B10]' : 'text-[#98A2B3] hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {t.processedLabel}
+                </button>
+              </div>
+              <span className="text-[11px] text-[#8592A6]">
+                {bypass ? t.bypassHintOriginal : t.bypassHintProcessed}
+              </span>
+            </div>
+          </div>
+
+          {/* 60fps Canvas Level Meter */}
+          <LevelMeter
+            isPlaying={isPlaying}
+            getMeterData={getMeterData}
+            title={t.meterTitle}
+            peakLabel={t.meterPeak}
+            lufsLabel={t.meterLufs}
+            clipLabel={t.meterClip}
+          />
+        </section>
+
+        {/* One-Tap Presets (horizontal snap scroll on mobile) */}
+        <PresetGrid
+          activePreset={activePreset}
+          t={t}
+          onSelectPreset={handleSelectPreset}
+        />
+
+        {/* Studio Processing Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-5 flex flex-col gap-6">
+            <CleanControls
+              noiseClean={settings.noiseClean}
+              lowCutHz={settings.lowCutHz}
+              deEsser={settings.deEsser}
+              compressor={settings.compressor}
+              outputGainDb={settings.outputGainDb}
+              t={t}
+              onChange={handleSettingChange}
+            />
+          </div>
+
+          <div className="lg:col-span-7 flex flex-col gap-6">
+            <EqCard
+              eqBands={settings.eqBands}
+              eqPreset={settings.eqPreset}
+              t={t}
+              onSelectEqPreset={handleSelectEqPreset}
+              onBandChange={handleEqBandChange}
+            />
+
+            <SpaceCard
+              reverbMode={settings.reverbMode}
+              reverbMix={settings.reverbMix}
+              reverbDecay={settings.reverbDecay}
+              delayEnabled={settings.delayEnabled}
+              delayTime={settings.delayTime}
+              delayFeedback={settings.delayFeedback}
+              delayMix={settings.delayMix}
+              t={t}
+              onChange={handleSettingChange}
+            />
+          </div>
+        </div>
+
+        {/* Offline Export Card */}
+        <ExportCard
+          loudnessTarget={settings.loudnessTarget}
+          hasAudio={audioReady}
+          exportState={exportState}
+          readyExport={readyExport}
+          t={t}
+          onChangeLoudness={handleChangeLoudness}
+          onExport={handleExport}
+        />
+
+        {/* Mazeed Tools / More Tools Hub */}
+        <MoreToolsSection
+          activeTab={moreToolTab}
+          onTabChange={setMoreToolTab}
+          settings={settings}
+          duration={fileMeta?.duration ?? 0}
+          hasAudio={audioReady}
+          silenceRegions={silenceRegions}
+          bgMusicMeta={bgMusicMeta}
+          bgMusicError={bgMusicError}
+          customPresets={customPresets}
+          batchItems={batchItems}
+          batchProcessing={batchProcessing}
+          batchFormat={batchFormat}
+          pwa={pwa}
+          t={t}
+          onChangeSetting={handleSettingChange}
+          onLoadBgMusic={handleLoadBgMusic}
+          onRemoveBgMusic={handleRemoveBgMusic}
+          onSaveCustomPreset={handleSaveCustomPreset}
+          onLoadCustomPreset={handleLoadCustomPreset}
+          onDeleteCustomPreset={handleDeleteCustomPreset}
+          onAddBatchFiles={handleAddBatchFiles}
+          onClearBatch={handleClearBatch}
+          onChangeBatchFormat={setBatchFormat}
+          onStartBatch={handleStartBatch}
+          onNotify={showNotice}
+        />
+
+        {/* Bilingual Guide Section */}
+        <GuideSection t={t} />
+      </main>
+
+      <footer className="border-t border-white/[0.06] py-6 pb-24 lg:pb-6">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#6E7A8D]">
+          <span>{t.footerLine}</span>
+          <span>{t.privacyNote}</span>
+        </div>
+      </footer>
+
+      {/* Frosted glass sticky mobile bottom player bar */}
+      <MobilePlayerBar
+        hasAudio={audioReady}
+        isPlaying={isPlaying}
+        bypass={bypass}
+        staticTime={staticTime}
+        duration={fileMeta?.duration ?? 0}
+        getCurrentTime={getCurrentTime}
+        getMeterData={getMeterData}
+        t={t}
+        onTogglePlay={handleTogglePlay}
+        onToggleBypass={handleToggleBypass}
+      />
+    </div>
+  );
+}
