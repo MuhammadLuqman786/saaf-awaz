@@ -34,6 +34,7 @@ import type {
   CustomPreset,
   ExportFormat,
   SilenceRegion,
+  TranscriptCue,
 } from '../types';
 
 export type MoreToolTab =
@@ -67,6 +68,8 @@ interface MoreToolsSectionProps {
   batchItems: BatchItem[];
   batchProcessing: boolean;
   batchFormat: ExportFormat;
+  transcriptCues: TranscriptCue[];
+  fillerCount: number;
   pwa: PwaState;
   t: Translations;
   onChangeSetting: <K extends keyof AudioSettings>(key: K, value: AudioSettings[K]) => void;
@@ -79,14 +82,8 @@ interface MoreToolsSectionProps {
   onClearBatch: () => void;
   onChangeBatchFormat: (fmt: ExportFormat) => void;
   onStartBatch: () => void;
+  onTranscriptChange: (cues: TranscriptCue[]) => void;
   onNotify: (msg: string) => void;
-}
-
-interface TranscriptLine {
-  id: string;
-  startSec: number;
-  endSec: number;
-  text: string;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -139,13 +136,98 @@ function formatSrtTime(seconds: number): string {
   return `${pad(hrs)}:${pad(mins)}:${pad(secs)},${pad(ms, 3)}`;
 }
 
-function buildSrtContent(lines: TranscriptLine[]): string {
+function formatVttTime(seconds: number): string {
+  const safe = Math.max(0, seconds);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const ms = Math.floor((safe - Math.floor(safe)) * 1000);
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  return `${pad(hrs)}:${pad(mins)}:${pad(secs)}.${pad(ms, 3)}`;
+}
+
+/**
+ * Wraps cue text cleanly to max ~42 chars per line, max 2 lines.
+ */
+function wrapCaptionLines(rawText: string, maxCharsPerLine = 42): string {
+  const words = rawText.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '';
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if (current.length + 1 + w.length <= maxCharsPerLine) {
+      current += ` ${w}`;
+    } else {
+      lines.push(current);
+      current = w;
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length <= 2) return lines.join('\n');
+  return `${lines[0]}\n${lines.slice(1).join(' ')}`;
+}
+
+/**
+ * Splits a long spoken utterance into readable cues (max ~84 chars / 2 lines, 1.0–6.0s each, non-overlapping).
+ */
+function splitIntoCaptionCues(
+  text: string,
+  startSec: number,
+  endSec: number,
+  idPrefix: string,
+): TranscriptCue[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const chunks: string[] = [];
+  let buf = '';
+  for (const w of words) {
+    if (!buf) {
+      buf = w;
+    } else if (buf.length + 1 + w.length <= 80) {
+      buf += ` ${w}`;
+    } else {
+      chunks.push(buf);
+      buf = w;
+    }
+  }
+  if (buf) chunks.push(buf);
+
+  const totalDur = Math.max(chunks.length * 1.0, Math.min(chunks.length * 6.0, endSec - startSec));
+  const perChunk = totalDur / chunks.length;
+  let cursor = startSec;
+  return chunks.map((chunk, idx) => {
+    const s = cursor;
+    const rawDur = Math.max(1.0, Math.min(6.0, perChunk));
+    const e = s + rawDur;
+    cursor = e;
+    return {
+      id: `${idPrefix}-${idx}`,
+      startSec: s,
+      endSec: e,
+      text: chunk,
+    };
+  });
+}
+
+function buildSrtContent(lines: TranscriptCue[]): string {
   return lines
     .map(
       (line, idx) =>
-        `${idx + 1}\n${formatSrtTime(line.startSec)} --> ${formatSrtTime(line.endSec)}\n${line.text}\n`,
+        `${idx + 1}\n${formatSrtTime(line.startSec)} --> ${formatSrtTime(line.endSec)}\n${wrapCaptionLines(line.text)}\n`,
     )
     .join('\n');
+}
+
+function buildVttContent(lines: TranscriptCue[]): string {
+  const body = lines
+    .map(
+      (line) =>
+        `${formatVttTime(line.startSec)} --> ${formatVttTime(line.endSec)}\n${wrapCaptionLines(line.text)}\n`,
+    )
+    .join('\n');
+  return `WEBVTT\n\n${body}`;
 }
 
 function trackBackground(value: number, min: number, max: number): CSSProperties {
@@ -171,14 +253,15 @@ interface SwitchRowProps {
   checked: boolean;
   onLabel: string;
   offLabel: string;
+  disabled?: boolean;
   onToggle: () => void;
 }
 
-function SwitchRow({ id, label, desc, checked, onLabel, offLabel, onToggle }: SwitchRowProps) {
+function SwitchRow({ id, label, desc, checked, onLabel, offLabel, disabled = false, onToggle }: SwitchRowProps) {
   return (
-    <div className="flex items-start sm:items-center justify-between gap-4">
+    <div className={`flex items-start sm:items-center justify-between gap-4 ${disabled ? 'opacity-55' : ''}`}>
       <div className="min-w-0">
-        <label htmlFor={id} className="text-[15px] font-medium text-[#F2F4F7] cursor-pointer block">
+        <label htmlFor={id} className={`text-[15px] font-medium text-[#F2F4F7] block ${disabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
           {label}
         </label>
         <p className="text-xs text-[#8592A6] mt-0.5 leading-relaxed">{desc}</p>
@@ -187,9 +270,10 @@ function SwitchRow({ id, label, desc, checked, onLabel, offLabel, onToggle }: Sw
         id={id}
         type="button"
         role="switch"
+        disabled={disabled}
         aria-checked={checked}
         onClick={onToggle}
-        className="flex items-center gap-2.5 min-h-[44px] px-2 cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[#F5A524] focus-visible:outline-offset-2 rounded-xl"
+        className="flex items-center gap-2.5 min-h-[44px] px-2 cursor-pointer disabled:cursor-not-allowed shrink-0 focus-visible:outline-2 focus-visible:outline-[#F5A524] focus-visible:outline-offset-2 rounded-xl"
       >
         <span className={`text-xs font-semibold transition-colors ${checked ? 'text-[#F5A524]' : 'text-[#98A2B3]'}`}>
           {checked ? onLabel : offLabel}
@@ -225,6 +309,8 @@ export const MoreToolsSection = memo(function MoreToolsSection({
   batchItems,
   batchProcessing,
   batchFormat,
+  transcriptCues,
+  fillerCount,
   pwa,
   t,
   onChangeSetting,
@@ -237,6 +323,7 @@ export const MoreToolsSection = memo(function MoreToolsSection({
   onClearBatch,
   onChangeBatchFormat,
   onStartBatch,
+  onTranscriptChange,
   onNotify,
 }: MoreToolsSectionProps) {
   const musicInputRef = useRef<HTMLInputElement>(null);
@@ -251,28 +338,40 @@ export const MoreToolsSection = memo(function MoreToolsSection({
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [captionsError, setCaptionsError] = useState<string | null>(null);
-  const [transcriptLines, setTranscriptLines] = useState<TranscriptLine[]>([]);
   const [srtUrl, setSrtUrl] = useState<string | null>(null);
+  const [vttUrl, setVttUrl] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
   const listenStartMsRef = useRef<number>(0);
   const lastLineEndSecRef = useRef<number>(0);
   const srtUrlRef = useRef<string | null>(null);
+  const vttUrlRef = useRef<string | null>(null);
+  const cuesRef = useRef<TranscriptCue[]>(transcriptCues);
+  cuesRef.current = transcriptCues;
 
   useEffect(() => {
     if (srtUrlRef.current) {
       URL.revokeObjectURL(srtUrlRef.current);
       srtUrlRef.current = null;
     }
-    if (transcriptLines.length === 0) {
+    if (vttUrlRef.current) {
+      URL.revokeObjectURL(vttUrlRef.current);
+      vttUrlRef.current = null;
+    }
+    if (transcriptCues.length === 0) {
       setSrtUrl(null);
+      setVttUrl(null);
       return;
     }
-    const content = buildSrtContent(transcriptLines);
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    srtUrlRef.current = url;
-    setSrtUrl(url);
-  }, [transcriptLines]);
+    const srtBlob = new Blob([buildSrtContent(transcriptCues)], { type: 'text/plain;charset=utf-8' });
+    const nextSrtUrl = URL.createObjectURL(srtBlob);
+    srtUrlRef.current = nextSrtUrl;
+    setSrtUrl(nextSrtUrl);
+
+    const vttBlob = new Blob([buildVttContent(transcriptCues)], { type: 'text/vtt;charset=utf-8' });
+    const nextVttUrl = URL.createObjectURL(vttBlob);
+    vttUrlRef.current = nextVttUrl;
+    setVttUrl(nextVttUrl);
+  }, [transcriptCues]);
 
   useEffect(() => {
     return () => {
@@ -288,6 +387,10 @@ export const MoreToolsSection = memo(function MoreToolsSection({
       if (srtUrlRef.current) {
         URL.revokeObjectURL(srtUrlRef.current);
         srtUrlRef.current = null;
+      }
+      if (vttUrlRef.current) {
+        URL.revokeObjectURL(vttUrlRef.current);
+        vttUrlRef.current = null;
       }
     };
   }, []);
@@ -320,8 +423,8 @@ export const MoreToolsSection = memo(function MoreToolsSection({
     rec.continuous = true;
     rec.interimResults = true;
     listenStartMsRef.current = Date.now();
-    lastLineEndSecRef.current = transcriptLines.length > 0
-      ? transcriptLines[transcriptLines.length - 1].endSec
+    lastLineEndSecRef.current = cuesRef.current.length > 0
+      ? cuesRef.current[cuesRef.current.length - 1].endSec
       : 0;
 
     rec.onresult = (event) => {
@@ -332,21 +435,16 @@ export const MoreToolsSection = memo(function MoreToolsSection({
         if (!text) continue;
         if (res.isFinal) {
           const nowSec = Math.max(
-            lastLineEndSecRef.current + 0.5,
+            lastLineEndSecRef.current + 1.0,
             (Date.now() - listenStartMsRef.current) / 1000,
           );
           const startSec = lastLineEndSecRef.current;
-          const endSec = Math.max(startSec + 1.2, nowSec);
-          lastLineEndSecRef.current = endSec;
-          setTranscriptLines((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${i}`,
-              startSec,
-              endSec,
-              text,
-            },
-          ]);
+          const endSec = Math.max(startSec + 1.0, nowSec);
+          const split = splitIntoCaptionCues(text, startSec, endSec, `${Date.now()}-${i}`);
+          if (split.length > 0) {
+            lastLineEndSecRef.current = split[split.length - 1].endSec;
+            onTranscriptChange([...cuesRef.current, ...split]);
+          }
         } else {
           interim += (interim ? ' ' : '') + text;
         }
@@ -373,7 +471,7 @@ export const MoreToolsSection = memo(function MoreToolsSection({
       setCaptionsError(t.captionsPermError);
       setIsListening(false);
     }
-  }, [captionsLang, t.captionsPermError, transcriptLines]);
+  }, [captionsLang, t.captionsPermError, onTranscriptChange]);
 
   const effectiveTrimEnd = duration > 0
     ? settings.trimEnd > settings.trimStart + 0.05 && settings.trimEnd <= duration
@@ -648,7 +746,7 @@ export const MoreToolsSection = memo(function MoreToolsSection({
               />
             </div>
 
-            <div className="pt-4">
+            <div className="py-4">
               <div className="flex items-baseline justify-between gap-4 mb-1">
                 <label htmlFor="plosiveReduce" className="text-[15px] font-medium text-[#F2F4F7]">
                   {t.plosiveLabel}
@@ -670,6 +768,38 @@ export const MoreToolsSection = memo(function MoreToolsSection({
                 style={trackBackground(settings.plosiveReduce, 0, 100)}
               />
             </div>
+
+            <div className="py-4">
+              <SwitchRow
+                id="mouthClickRepair"
+                label={t.mouthClickLabel}
+                desc={t.mouthClickDesc}
+                checked={settings.mouthClickRepair}
+                onLabel={t.humOn}
+                offLabel={t.humOff}
+                onToggle={() => onChangeSetting('mouthClickRepair', !settings.mouthClickRepair)}
+              />
+            </div>
+
+            <div className="pt-4 flex flex-col gap-1.5">
+              <SwitchRow
+                id="removeFillerWords"
+                label={t.fillerWordsLabel}
+                desc={t.fillerWordsDesc}
+                checked={transcriptCues.length > 0 && settings.removeFillerWords}
+                disabled={transcriptCues.length === 0}
+                onLabel={t.humOn}
+                offLabel={t.humOff}
+                onToggle={() => onChangeSetting('removeFillerWords', !settings.removeFillerWords)}
+              />
+              {transcriptCues.length === 0 ? (
+                <p className="text-xs text-[#FCD34D]/85">{t.fillerDisabledHint}</p>
+              ) : (
+                <p className="text-xs font-mono text-[#98A2B3]">
+                  {fillerCount} {t.fillerFoundCount}
+                </p>
+              )}
+            </div>
           </div>
         )}
 
@@ -678,7 +808,7 @@ export const MoreToolsSection = memo(function MoreToolsSection({
             <input
               ref={musicInputRef}
               type="file"
-              accept=".mp3,.wav,.m4a,.ogg,audio/*"
+              accept=".mp3,.wav,.flac,.m4a,.ogg,audio/*"
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -869,7 +999,7 @@ export const MoreToolsSection = memo(function MoreToolsSection({
               ref={batchInputRef}
               type="file"
               multiple
-              accept=".mp3,.wav,.m4a,.ogg,audio/*"
+              accept=".mp3,.wav,.flac,.m4a,.ogg,audio/*"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
@@ -1191,10 +1321,10 @@ export const MoreToolsSection = memo(function MoreToolsSection({
                       <span>{isListening ? t.captionsStopBtn : t.captionsStartBtn}</span>
                     </button>
 
-                    {transcriptLines.length > 0 && (
+                    {transcriptCues.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setTranscriptLines([])}
+                        onClick={() => onTranscriptChange([])}
                         className="min-h-[46px] px-3.5 rounded-xl text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-[#D0D5DD] border border-white/[0.09] cursor-pointer"
                       >
                         {t.captionsClearBtn}
@@ -1211,6 +1341,17 @@ export const MoreToolsSection = memo(function MoreToolsSection({
                         <span>{t.captionsDownloadSrt}</span>
                       </a>
                     )}
+
+                    {vttUrl && (
+                      <a
+                        href={vttUrl}
+                        download="saaf_awaz_captions.vtt"
+                        className="studio-btn min-h-[46px] px-4 rounded-xl text-sm font-semibold bg-white/[0.08] hover:bg-white/[0.14] text-[#F2F4F7] border border-white/[0.14] flex items-center gap-1.5"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>{t.captionsDownloadVtt}</span>
+                      </a>
+                    )}
                   </div>
                 </div>
 
@@ -1224,17 +1365,33 @@ export const MoreToolsSection = memo(function MoreToolsSection({
                   <div className="text-xs font-medium text-[#FCD34D]">{t.captionsListening}</div>
                 )}
 
-                <div className="rounded-xl bg-[#07090D] border border-white/[0.08] p-3.5 min-h-[112px] max-h-64 overflow-y-auto flex flex-col gap-2">
-                  {transcriptLines.length === 0 && !interimText ? (
+                {transcriptCues.length > 0 && (
+                  <p className="text-xs text-[#98A2B3]">{t.captionsEditHint}</p>
+                )}
+
+                <div className="rounded-xl bg-[#07090D] border border-white/[0.08] p-3.5 min-h-[112px] max-h-72 overflow-y-auto flex flex-col gap-2.5">
+                  {transcriptCues.length === 0 && !interimText ? (
                     <span className="text-xs text-[#6E7A8D]">{t.captionsEmpty}</span>
                   ) : (
                     <>
-                      {transcriptLines.map((line) => (
-                        <div key={line.id} className="text-sm text-[#E4E7EC] flex gap-2.5">
-                          <span className="font-mono tabular-nums text-[11px] text-[#F5A524] shrink-0 mt-0.5">
-                            {formatTime(line.startSec)}
+                      {transcriptCues.map((line) => (
+                        <div key={line.id} className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2.5">
+                          <span className="font-mono tabular-nums text-[11px] text-[#F5A524] shrink-0 whitespace-nowrap">
+                            {formatTime(line.startSec)} – {formatTime(line.endSec)}
                           </span>
-                          <span dir="auto">{line.text}</span>
+                          <input
+                            type="text"
+                            dir="auto"
+                            value={line.text}
+                            placeholder={t.captionsCuePlaceholder}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              onTranscriptChange(
+                                transcriptCues.map((c) => (c.id === line.id ? { ...c, text: val } : c)),
+                              );
+                            }}
+                            className="flex-1 min-h-[38px] px-3 rounded-lg bg-white/[0.04] border border-white/[0.08] text-sm text-[#E4E7EC] focus:outline-none focus:border-[#F5A524]"
+                          />
                         </div>
                       ))}
                       {interimText && (

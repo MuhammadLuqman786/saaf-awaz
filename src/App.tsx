@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
+  Activity,
+  CheckCircle2,
+  Columns2,
   FileAudio,
+  Film,
   Loader2,
   Pause,
   Play,
   Repeat,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -21,9 +26,11 @@ import {
   formatBytes,
   formatTime,
 } from './audio/dsp';
+import { findFillerWordRegions } from './audio/studioDsp';
+import { exportCleanedVideo, pickSupportedVideoMime } from './audio/videoExport';
 import { CleanControls } from './components/CleanControls';
 import { EqCard } from './components/EqCard';
-import { ExportCard } from './components/ExportCard';
+import { ExportCard, type VideoExportUiState } from './components/ExportCard';
 import { GuideSection } from './components/GuideSection';
 import { LevelMeter } from './components/LevelMeter';
 import { LiveTimeReadout } from './components/LiveTimeReadout';
@@ -34,7 +41,7 @@ import { SpaceCard } from './components/SpaceCard';
 import { WaveformDisplay } from './components/WaveformDisplay';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { TRANSLATIONS } from './i18n';
-import { DEFAULT_SETTINGS, EQ_PRESETS, PRESET_CONFIGS } from './presets';
+import { DEFAULT_SETTINGS, EQ_PRESETS, LOUDNESS_PROFILES, PRESET_CONFIGS } from './presets';
 import {
   clearBgMusic,
   clearLastExport,
@@ -62,11 +69,15 @@ import type {
   ExportFormat,
   ExportState,
   Language,
+  LoudnessProfile,
   LoudnessTarget,
   MeterData,
+  NoiseStats,
   PresetId,
   ReadyExport,
+  ReadyVideoExport,
   SilenceRegion,
+  TranscriptCue,
 } from './types';
 
 const IDLE_METER: MeterData = {
@@ -82,6 +93,12 @@ const IDLE_EXPORT: ExportState = {
   progress: 0,
   fileSizeBytes: null,
   fileName: null,
+  errorMessage: null,
+};
+
+const IDLE_VIDEO_EXPORT: VideoExportUiState = {
+  status: 'idle',
+  progress: 0,
   errorMessage: null,
 };
 
@@ -135,6 +152,20 @@ export default function App() {
   const [exportState, setExportState] = useState<ExportState>(IDLE_EXPORT);
   const [readyExport, setReadyExport] = useState<ReadyExport | null>(null);
 
+  // Studio Clean, Noise Stats, Compare Mode, Video & Captions state
+  const [cleanedPeaks, setCleanedPeaks] = useState<Float32Array>(() => new Float32Array(0));
+  const [studioCleanActive, setStudioCleanActive] = useState(false);
+  const [studioCleanBusy, setStudioCleanBusy] = useState(false);
+  const [studioCleanProgress, setStudioCleanProgress] = useState(0);
+  const [studioCleanStage, setStudioCleanStage] = useState('');
+  const [studioCleanError, setStudioCleanError] = useState<string | null>(null);
+  const [noiseStats, setNoiseStats] = useState<NoiseStats | null>(null);
+  const [waveformCompareMode, setWaveformCompareMode] = useState<'toggle' | 'sideBySide'>('toggle');
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoExportState, setVideoExportState] = useState<VideoExportUiState>(IDLE_VIDEO_EXPORT);
+  const [readyVideoExport, setReadyVideoExport] = useState<ReadyVideoExport | null>(null);
+  const [transcriptCues, setTranscriptCues] = useState<TranscriptCue[]>([]);
+
   // More Tools state
   const [moreToolTab, setMoreToolTab] = useState<MoreToolTab>('silence');
   const [bgMusicMeta, setBgMusicMeta] = useState<BgMusicMeta | null>(null);
@@ -145,6 +176,10 @@ export default function App() {
   const [batchProcessing, setBatchProcessing] = useState<boolean>(false);
 
   const engineRef = useRef<AudioEngine | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoUrlRef = useRef<string | null>(null);
+  const videoExportUrlRef = useRef<string | null>(null);
+  const videoAbortRef = useRef<AbortController | null>(null);
   const settingsRef = useRef<AudioSettings>(settings);
   const prefsRef = useRef<StoredPreferences>(initPrefs);
   const persistTimerRef = useRef<number | null>(null);
@@ -153,6 +188,12 @@ export default function App() {
   const downloadUrlRef = useRef<string | null>(null);
   const batchUrlsRef = useRef<string[]>([]);
   const fileLoadGenRef = useRef<number>(0);
+
+  const detectedVideoFormat = useMemo(() => {
+    const picked = pickSupportedVideoMime();
+    if (!picked) return { label: '', extension: 'webm' as const, supported: false };
+    return { label: picked.codecLabel, extension: picked.extension, supported: true };
+  }, []);
 
   settingsRef.current = settings;
   prefsRef.current = { lang, settings, activePreset, bypass, loop };
@@ -229,6 +270,8 @@ export default function App() {
             url,
             fileName: savedExport.fileName,
             fileSizeBytes: savedExport.fileSizeBytes || restoredBlob.size,
+            beforeLufs: savedExport.beforeLufs,
+            afterLufs: savedExport.afterLufs,
           });
           setExportState({
             status: 'done',
@@ -255,10 +298,19 @@ export default function App() {
               channels: savedSource.channels ?? 1,
               sizeBytes: savedSource.sizeBytes || savedSource.blob.size,
               isSample: savedSource.isSample ?? false,
+              isVideo: savedSource.isVideo ?? savedSource.type.startsWith('video/'),
+              videoMime: savedSource.videoMime ?? (savedSource.type.startsWith('video/') ? savedSource.type : undefined),
             });
             setPeaks(new Float32Array(savedSource.peaks!));
             setFileRestored(true);
             setIsCheckingStorage(false);
+          }
+
+          if (savedSource.isVideo || savedSource.type.startsWith('video/')) {
+            if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+            const vUrl = URL.createObjectURL(savedSource.blob);
+            videoUrlRef.current = vUrl;
+            setVideoUrl(vUrl);
           }
 
           setIsDecodingBackground(true);
@@ -283,6 +335,8 @@ export default function App() {
                   duration: result.meta.duration,
                   sampleRate: result.meta.sampleRate,
                   channels: result.meta.channels,
+                  isVideo: result.meta.isVideo,
+                  videoMime: result.meta.videoMime,
                 });
               }
             }
@@ -328,6 +382,15 @@ export default function App() {
         URL.revokeObjectURL(downloadUrlRef.current);
         downloadUrlRef.current = null;
       }
+      if (videoUrlRef.current) {
+        URL.revokeObjectURL(videoUrlRef.current);
+        videoUrlRef.current = null;
+      }
+      if (videoExportUrlRef.current) {
+        URL.revokeObjectURL(videoExportUrlRef.current);
+        videoExportUrlRef.current = null;
+      }
+      videoAbortRef.current?.abort();
       for (const u of batchUrlsRef.current) {
         URL.revokeObjectURL(u);
       }
@@ -370,6 +433,28 @@ export default function App() {
     setStaticTime(0);
   }, []);
 
+  const clearStudioState = useCallback(() => {
+    setCleanedPeaks(new Float32Array(0));
+    setStudioCleanActive(false);
+    setStudioCleanBusy(false);
+    setStudioCleanProgress(0);
+    setStudioCleanStage('');
+    setStudioCleanError(null);
+    setNoiseStats(null);
+    setWaveformCompareMode('toggle');
+  }, []);
+
+  const clearReadyVideoExport = useCallback(() => {
+    videoAbortRef.current?.abort();
+    videoAbortRef.current = null;
+    if (videoExportUrlRef.current) {
+      URL.revokeObjectURL(videoExportUrlRef.current);
+      videoExportUrlRef.current = null;
+    }
+    setReadyVideoExport(null);
+    setVideoExportState(IDLE_VIDEO_EXPORT);
+  }, []);
+
   const clearReadyExport = useCallback(() => {
     if (downloadUrlRef.current) {
       URL.revokeObjectURL(downloadUrlRef.current);
@@ -389,8 +474,22 @@ export default function App() {
     setLoadError(null);
     setFileRestored(false);
     clearReadyExport();
+    clearReadyVideoExport();
+    clearStudioState();
     try {
       const result = await engine.loadFile(file);
+      if (videoUrlRef.current) {
+        URL.revokeObjectURL(videoUrlRef.current);
+        videoUrlRef.current = null;
+      }
+      if (result.meta.isVideo) {
+        const nextVideoUrl = URL.createObjectURL(file);
+        videoUrlRef.current = nextVideoUrl;
+        setVideoUrl(nextVideoUrl);
+      } else {
+        setVideoUrl(null);
+      }
+
       setFileMeta(result.meta);
       setPeaks(result.peaks);
       setBufferVersion((v) => v + 1);
@@ -403,7 +502,7 @@ export default function App() {
       const saved = await saveSourceAudio({
         blob: file,
         name: file.name,
-        type: file.type || 'audio/wav',
+        type: file.type || (result.meta.isVideo ? 'video/mp4' : 'audio/wav'),
         sizeBytes: file.size,
         isSample: false,
         savedAt: Date.now(),
@@ -411,6 +510,8 @@ export default function App() {
         duration: result.meta.duration,
         sampleRate: result.meta.sampleRate,
         channels: result.meta.channels,
+        isVideo: result.meta.isVideo,
+        videoMime: result.meta.videoMime,
       });
       setStorageWarning(!saved);
     } catch {
@@ -418,7 +519,7 @@ export default function App() {
     } finally {
       setIsDecodingBackground(false);
     }
-  }, [lang, clearReadyExport]);
+  }, [lang, clearReadyExport, clearReadyVideoExport, clearStudioState]);
 
   const handleRemoveFile = useCallback(async () => {
     const engine = engineRef.current;
@@ -431,13 +532,20 @@ export default function App() {
     setStaticTime(0);
     setFileMeta(null);
     setPeaks(new Float32Array(0));
+    if (videoUrlRef.current) {
+      URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = null;
+    }
+    setVideoUrl(null);
     setBufferVersion((v) => v + 1);
     setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
     engine?.clearBuffer();
+    clearStudioState();
     clearReadyExport();
+    clearReadyVideoExport();
     await clearSourceAudio();
     setStorageWarning(false);
-  }, [clearReadyExport]);
+  }, [clearReadyExport, clearReadyVideoExport, clearStudioState]);
 
   const handleLoadSample = useCallback(async () => {
     const engine = engineRef.current;
@@ -447,7 +555,14 @@ export default function App() {
     setIsDecodingBackground(false);
     setLoadError(null);
     setFileRestored(false);
+    if (videoUrlRef.current) {
+      URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = null;
+    }
+    setVideoUrl(null);
     clearReadyExport();
+    clearReadyVideoExport();
+    clearStudioState();
     try {
       const label = TRANSLATIONS[lang].sampleVoiceLoaded;
       const result = await engine.loadSampleVoice(label);
@@ -470,18 +585,40 @@ export default function App() {
     } catch {
       setLoadError(TRANSLATIONS[lang].decodingError);
     }
-  }, [lang, activePreset, handlePlaybackEnded, clearReadyExport]);
+  }, [lang, activePreset, handlePlaybackEnded, clearReadyExport, clearReadyVideoExport, clearStudioState]);
+
+  // Sync muted <video> preview element with AudioEngine play/pause/seek/speed/loop
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !videoUrl) return;
+    v.loop = loop;
+    v.playbackRate = Math.max(0.5, Math.min(2.0, settings.speed));
+    if (isPlaying) {
+      const engineTime = engineRef.current?.getCurrentTime() ?? 0;
+      if (Math.abs(v.currentTime - engineTime) > 0.25) {
+        v.currentTime = engineTime;
+      }
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  }, [isPlaying, videoUrl, loop, settings.speed]);
 
   const handleTogglePlay = useCallback(async () => {
     const engine = engineRef.current;
     if (!engine || !engine.hasBuffer()) return;
     if (engine.getIsPlaying()) {
       engine.pause();
+      videoRef.current?.pause();
       setIsPlaying(false);
       setStaticTime(engine.getCurrentTime());
     } else {
       await engine.play(handlePlaybackEnded);
       setIsPlaying(true);
+      if (videoRef.current) {
+        videoRef.current.currentTime = engine.getCurrentTime();
+        void videoRef.current.play().catch(() => {});
+      }
     }
   }, [handlePlaybackEnded]);
 
@@ -489,6 +626,10 @@ export default function App() {
     const engine = engineRef.current;
     if (!engine) return;
     engine.stop();
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.currentTime = 0;
+    }
     setIsPlaying(false);
     setStaticTime(0);
   }, []);
@@ -497,12 +638,47 @@ export default function App() {
     const engine = engineRef.current;
     if (!engine || !engine.hasBuffer()) return;
     setStaticTime(seconds);
+    if (videoRef.current) {
+      videoRef.current.currentTime = seconds;
+    }
     await engine.seek(seconds, handlePlaybackEnded);
   }, [handlePlaybackEnded]);
 
   const handleToggleBypass = useCallback(() => {
     setBypass((v) => !v);
   }, []);
+
+  const handleRunStudioClean = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || !engine.hasBuffer() || studioCleanBusy) return;
+    setStudioCleanBusy(true);
+    setStudioCleanError(null);
+    setStudioCleanProgress(4);
+    setStudioCleanStage('Preparing...');
+    try {
+      const { peaks: nextCleanPeaks, stats } = await engine.runStudioClean(
+        settingsRef.current,
+        (pct, stage) => {
+          setStudioCleanProgress(pct);
+          setStudioCleanStage(stage);
+        },
+      );
+      setCleanedPeaks(nextCleanPeaks);
+      setNoiseStats(stats);
+      setStudioCleanActive(true);
+      setBypass(false);
+      setWaveformCompareMode('sideBySide');
+    } catch {
+      setStudioCleanError(TRANSLATIONS[lang].studioCleanError);
+    } finally {
+      setStudioCleanBusy(false);
+    }
+  }, [studioCleanBusy, lang]);
+
+  const handleRevertStudioClean = useCallback(() => {
+    engineRef.current?.clearStudioClean();
+    clearStudioState();
+  }, [clearStudioState]);
 
   // Spacebar toggles play/pause when not typing or focusing controls
   useEffect(() => {
@@ -551,6 +727,7 @@ export default function App() {
     });
     const nonPresetKeys: Array<keyof AudioSettings> = [
       'loudnessTarget',
+      'loudnessProfile',
       'trimStart',
       'trimEnd',
       'silenceRemove',
@@ -560,15 +737,23 @@ export default function App() {
       'bgDuckAmount',
       'speed',
       'pitchSemitones',
+      'mouthClickRepair',
+      'removeFillerWords',
     ];
     if (!nonPresetKeys.includes(key)) {
       setActivePreset('custom');
     }
   }, []);
 
-  const handleChangeLoudness = useCallback((val: LoudnessTarget) => {
-    handleSettingChange('loudnessTarget', val);
-  }, [handleSettingChange]);
+  const handleChangeLoudnessProfile = useCallback((profile: LoudnessProfile) => {
+    const spec = LOUDNESS_PROFILES[profile];
+    const target: LoudnessTarget = spec.targetLufs === -16 ? -16 : spec.targetLufs === -18 ? -18 : -14;
+    setSettings((prev) => {
+      const next: AudioSettings = { ...prev, loudnessProfile: profile, loudnessTarget: target };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+  }, []);
 
   const handleSelectEqPreset = useCallback((preset: Exclude<EqPresetId, 'custom'>) => {
     setSettings((prev) => {
@@ -603,12 +788,19 @@ export default function App() {
       ...DEFAULT_SETTINGS,
       eqBands: [...DEFAULT_SETTINGS.eqBands],
     };
+    engineRef.current?.clearStudioClean();
+    clearStudioState();
     engineRef.current?.applySettings(next);
     setSettings(next);
     setActivePreset('custom');
     setBypass(false);
     showNotice(TRANSLATIONS[lang].resetConfirm);
-  }, [showNotice, lang]);
+  }, [showNotice, lang, clearStudioState]);
+
+  const fillerRegions = useMemo(
+    () => findFillerWordRegions(transcriptCues),
+    [transcriptCues],
+  );
 
   const handleExport = useCallback(async (format: ExportFormat) => {
     const engine = engineRef.current;
@@ -616,6 +808,9 @@ export default function App() {
 
     const currentSettings = settingsRef.current;
     const labels = TRANSLATIONS[lang];
+    const fillerCutRegions: SilenceRegion[] = currentSettings.removeFillerWords
+      ? fillerRegions.map((r) => ({ start: r.startSec, end: r.endSec }))
+      : [];
 
     setExportState({
       status: 'rendering',
@@ -627,15 +822,25 @@ export default function App() {
     });
 
     try {
-      const rendered = await engine.renderOffline(currentSettings, (pct) => {
-        setExportState((prev) => ({
-          ...prev,
-          progress: format === 'mp3' ? Math.round(pct * 0.5) : pct,
-        }));
-      });
+      const { buffer: rendered, beforeLufs, afterLufs, noiseStats: measuredStats } =
+        await engine.renderOffline(
+          currentSettings,
+          (pct) => {
+            setExportState((prev) => ({
+              ...prev,
+              progress: format === 'mp3' ? Math.round(pct * 0.5) : pct,
+            }));
+          },
+          fillerCutRegions,
+        );
+
+      setNoiseStats(measuredStats);
 
       const base = sanitizeBaseName(fileMeta.name);
-      const outName = `${base}_saaf_awaz_${Math.abs(currentSettings.loudnessTarget)}lufs.${format}`;
+      const profileSuffix = currentSettings.loudnessProfile === 'off'
+        ? 'raw'
+        : currentSettings.loudnessProfile;
+      const outName = `${base}_saaf_awaz_${profileSuffix}.${format}`;
       const mimeType: 'audio/wav' | 'audio/mpeg' = format === 'wav' ? 'audio/wav' : 'audio/mpeg';
       let blob: Blob;
 
@@ -677,6 +882,8 @@ export default function App() {
         url,
         fileName: outName,
         fileSizeBytes: normalizedBlob.size,
+        beforeLufs,
+        afterLufs,
       });
 
       setExportState({
@@ -695,6 +902,8 @@ export default function App() {
         mimeType,
         fileName: outName,
         fileSizeBytes: normalizedBlob.size,
+        beforeLufs,
+        afterLufs,
         savedAt: Date.now(),
       });
       if (!savedExport) {
@@ -724,7 +933,89 @@ export default function App() {
         errorMessage: format === 'mp3' ? labels.mp3ErrorFallback : labels.wavErrorFallback,
       });
     }
-  }, [fileMeta, lang]);
+  }, [fileMeta, lang, fillerRegions]);
+
+  const handleExportVideo = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || !fileMeta || !fileMeta.isVideo || !videoUrl || !engine.hasBuffer()) return;
+
+    const currentSettings = settingsRef.current;
+    const labels = TRANSLATIONS[lang];
+    const fillerCutRegions: SilenceRegion[] = currentSettings.removeFillerWords
+      ? fillerRegions.map((r) => ({ start: r.startSec, end: r.endSec }))
+      : [];
+
+    videoAbortRef.current?.abort();
+    const controller = new AbortController();
+    videoAbortRef.current = controller;
+
+    setVideoExportState({ status: 'rendering', progress: 2, errorMessage: null });
+
+    try {
+      const { buffer: cleanedAudio, noiseStats: measuredStats } = await engine.renderOffline(
+        currentSettings,
+        (pct) => {
+          setVideoExportState({ status: 'rendering', progress: Math.round(pct * 0.2), errorMessage: null });
+        },
+        fillerCutRegions,
+      );
+      setNoiseStats(measuredStats);
+      if (controller.signal.aborted) return;
+
+      const result = await exportCleanedVideo({
+        videoUrl,
+        cleanedAudio,
+        abortSignal: controller.signal,
+        onProgress: (pct) => {
+          setVideoExportState({
+            status: 'rendering',
+            progress: Math.min(99, 20 + Math.round(pct * 0.8)),
+            errorMessage: null,
+          });
+        },
+      });
+
+      if (videoExportUrlRef.current) {
+        URL.revokeObjectURL(videoExportUrlRef.current);
+      }
+      const outUrl = URL.createObjectURL(result.blob);
+      videoExportUrlRef.current = outUrl;
+
+      const base = sanitizeBaseName(fileMeta.name);
+      const outName = `${base}_saaf_awaz.${result.extension}`;
+
+      setReadyVideoExport({
+        blob: result.blob,
+        url: outUrl,
+        fileName: outName,
+        fileSizeBytes: result.blob.size,
+        mimeType: result.mimeType,
+        extension: result.extension,
+        codecLabel: result.codecLabel,
+      });
+      setVideoExportState({ status: 'done', progress: 100, errorMessage: null });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        setVideoExportState(IDLE_VIDEO_EXPORT);
+        return;
+      }
+      setVideoExportState({
+        status: 'error',
+        progress: 0,
+        errorMessage: err instanceof Error && err.message ? err.message : labels.exportVideoError,
+      });
+    } finally {
+      if (videoAbortRef.current === controller) {
+        videoAbortRef.current = null;
+      }
+    }
+  }, [fileMeta, videoUrl, lang, fillerRegions]);
+
+  const handleCancelVideoExport = useCallback(() => {
+    videoAbortRef.current?.abort();
+    videoAbortRef.current = null;
+    setVideoExportState(IDLE_VIDEO_EXPORT);
+  }, []);
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1067,11 +1358,11 @@ export default function App() {
           </div>
         )}
 
-        {/* Hidden file input supporting MP3/WAV/M4A/OGG */}
+        {/* Hidden file input supporting Audio (MP3/WAV/M4A/OGG) + Video (MP4/MOV/WebM) */}
         <input
           ref={fileInputRef}
           type="file"
-          accept=".mp3,.wav,.m4a,.ogg,audio/*"
+          accept=".mp3,.wav,.flac,.m4a,.ogg,.mp4,.mov,.webm,audio/*,video/*"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -1131,6 +1422,8 @@ export default function App() {
                 <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#F5A524]/25 to-[#F5A524]/8 border border-[#F5A524]/35 flex items-center justify-center text-[#F5A524] shrink-0">
                   {isDecodingBackground ? (
                     <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : fileMeta.isVideo ? (
+                    <Film className="w-5 h-5" />
                   ) : (
                     <FileAudio className="w-5 h-5" />
                   )}
@@ -1193,9 +1486,68 @@ export default function App() {
             </div>
           )}
 
-          {/* 60fps Canvas Waveform with hover scrub preview + trim/silence overlays */}
+          {/* Synced <video> Preview (muted; always plays AudioEngine's live/cleaned audio!) */}
+          {fileMeta?.isVideo && videoUrl && (
+            <div className="rounded-xl bg-[#07090D] border border-white/[0.08] overflow-hidden">
+              <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/[0.06] text-xs text-[#98A2B3]">
+                <span className="flex items-center gap-1.5 font-medium text-[#E4E7EC]">
+                  <Film className="w-3.5 h-3.5 text-[#F5A524]" />
+                  <span>{t.videoPreviewLabel}</span>
+                </span>
+                <span className="text-[11px] hidden sm:inline">{t.videoAudioOnlyNote}</span>
+              </div>
+              <video
+                ref={videoRef}
+                src={videoUrl}
+                muted
+                playsInline
+                onClick={() => void handleTogglePlay()}
+                className="w-full max-h-[340px] object-contain bg-black cursor-pointer"
+              />
+            </div>
+          )}
+
+          {/* Waveform Compare Mode Toggle (shown once Studio Clean creates a cleaned waveform) */}
+          {cleanedPeaks.length > 0 && hasAudio && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-[#98A2B3] flex items-center gap-1.5">
+                <Columns2 className="w-3.5 h-3.5 text-[#F5A524]" />
+                <span>{t.beforeAfterLabel}</span>
+              </span>
+              <div className="inline-flex p-0.5 rounded-lg bg-[#080A0F] border border-white/[0.09]">
+                <button
+                  type="button"
+                  onClick={() => setWaveformCompareMode('toggle')}
+                  className={`min-h-[32px] px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    waveformCompareMode === 'toggle'
+                      ? 'bg-[#F5A524] text-[#090B10]'
+                      : 'text-[#98A2B3] hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {t.waveformSingle}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWaveformCompareMode('sideBySide')}
+                  className={`min-h-[32px] px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    waveformCompareMode === 'sideBySide'
+                      ? 'bg-[#F5A524] text-[#090B10]'
+                      : 'text-[#98A2B3] hover:text-[#F2F4F7]'
+                  }`}
+                >
+                  {t.waveformSideBySide}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 60fps Canvas Waveform with hover scrub preview + side-by-side compare + trim/silence overlays */}
           <WaveformDisplay
             peaks={peaks}
+            cleanedPeaks={cleanedPeaks}
+            compareMode={waveformCompareMode}
+            originalWaveLabel={t.originalWaveLabel}
+            cleanedWaveLabel={t.cleanedWaveLabel}
             duration={fileMeta?.duration ?? 0}
             staticTime={staticTime}
             isPlaying={isPlaying}
@@ -1210,6 +1562,119 @@ export default function App() {
             getCurrentTime={getCurrentTime}
             onSeek={handleSeek}
           />
+
+          {/* Prominent 'Studio Clean' One-Button DSP Isolation Panel */}
+          <div className="rounded-xl bg-gradient-to-br from-[#231B10]/85 via-[#131720]/90 to-[#0D1017]/95 border border-[#F5A524]/35 p-4 flex flex-col gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-display font-bold text-[#F2F4F7]">
+                    {t.studioCleanBtn}
+                  </span>
+                  {studioCleanActive && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4ADE80]">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {t.studioCleanActive}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-[#CBD5E1]/85 mt-0.5 leading-relaxed">
+                  {t.studioCleanDesc}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={!audioReady || studioCleanBusy}
+                  onClick={() => void handleRunStudioClean()}
+                  className="studio-btn min-h-[50px] px-6 rounded-xl font-bold text-sm bg-gradient-to-r from-[#F5A524] to-[#FCD34D] hover:from-[#FBBF24] hover:to-[#FDE68A] text-[#090B10] shadow-[0_10px_26px_-10px_rgba(245,165,36,0.75)] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  {studioCleanBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>{t.studioCleanBtn}</span>
+                </button>
+                {studioCleanActive && !studioCleanBusy && (
+                  <button
+                    type="button"
+                    onClick={handleRevertStudioClean}
+                    className="studio-btn min-h-[50px] px-4 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.11] text-[#E4E7EC] border border-white/[0.12] cursor-pointer whitespace-nowrap"
+                  >
+                    {t.studioCleanRevert}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {studioCleanBusy && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#FDE68A] font-medium">
+                    {t.studioCleanProgressTitle}: {studioCleanStage}
+                  </span>
+                  <span className="font-mono tabular-nums text-[#F5A524] font-semibold">
+                    {studioCleanProgress}%
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-[#1C222D] overflow-hidden">
+                  <div
+                    className="progress-shimmer h-full bg-gradient-to-r from-[#D97706] via-[#F5A524] to-[#FCD34D] transition-transform duration-150 origin-left"
+                    style={{ width: '100%', transform: `scaleX(${Math.max(0.05, studioCleanProgress / 100)})` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {studioCleanError && (
+              <div className="text-xs text-[#FCA5A5]">{studioCleanError}</div>
+            )}
+
+            <p className="text-[11px] text-[#98A2B3]">{t.studioCleanHonestNote}</p>
+          </div>
+
+          {/* Real Measured Noise-Floor & Loudness Stats Card */}
+          {noiseStats && (
+            <div className="rounded-xl bg-[#090C12]/90 border border-white/[0.08] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#E4E7EC] flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-[#4ADE80]" />
+                  <span>{t.noiseStatsTitle}</span>
+                </span>
+                <span className="text-xs font-mono tabular-nums font-bold text-[#4ADE80]">
+                  {t.noiseReducedLabel} {noiseStats.reductionDb.toFixed(1)} dB
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
+                  <div className="text-[11px] text-[#8592A6]">{t.noiseBeforeLabel}</div>
+                  <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
+                    {noiseStats.beforeFloorDb.toFixed(1)} dBFS
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#0F2118]/70 border border-[#2F7A53]/50 px-3 py-2">
+                  <div className="text-[11px] text-[#9DD3B2]">{t.noiseAfterLabel}</div>
+                  <div className="font-mono tabular-nums font-semibold text-[#4ADE80] mt-0.5">
+                    {noiseStats.afterFloorDb.toFixed(1)} dBFS
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
+                  <div className="text-[11px] text-[#8592A6]">{t.lufsBeforeLabel}</div>
+                  <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
+                    {noiseStats.beforeLufs.toFixed(1)} LUFS
+                  </div>
+                </div>
+                <div className="rounded-lg bg-[#261E11]/60 border border-[#F5A524]/35 px-3 py-2">
+                  <div className="text-[11px] text-[#FCD34D]">{t.lufsAfterLabel}</div>
+                  <div className="font-mono tabular-nums font-semibold text-[#F5A524] mt-0.5">
+                    {noiseStats.afterLufs.toFixed(1)} LUFS
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Transport Bar + Animated Sliding Before/After Switch */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1366,13 +1831,19 @@ export default function App() {
 
         {/* Offline Export Card */}
         <ExportCard
-          loudnessTarget={settings.loudnessTarget}
+          loudnessProfile={settings.loudnessProfile}
           hasAudio={audioReady}
           exportState={exportState}
           readyExport={readyExport}
+          isVideo={Boolean(fileMeta?.isVideo)}
+          detectedVideoFormat={detectedVideoFormat}
+          videoExportState={videoExportState}
+          readyVideoExport={readyVideoExport}
           t={t}
-          onChangeLoudness={handleChangeLoudness}
+          onChangeLoudnessProfile={handleChangeLoudnessProfile}
           onExport={handleExport}
+          onExportVideo={() => void handleExportVideo()}
+          onCancelVideoExport={handleCancelVideoExport}
         />
 
         {/* Mazeed Tools / More Tools Hub */}
@@ -1389,6 +1860,8 @@ export default function App() {
           batchItems={batchItems}
           batchProcessing={batchProcessing}
           batchFormat={batchFormat}
+          transcriptCues={transcriptCues}
+          fillerCount={fillerRegions.length}
           pwa={pwa}
           t={t}
           onChangeSetting={handleSettingChange}
@@ -1401,6 +1874,7 @@ export default function App() {
           onClearBatch={handleClearBatch}
           onChangeBatchFormat={setBatchFormat}
           onStartBatch={handleStartBatch}
+          onTranscriptChange={setTranscriptCues}
           onNotify={showNotice}
         />
 

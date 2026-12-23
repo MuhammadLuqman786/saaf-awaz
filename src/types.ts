@@ -21,7 +21,17 @@ export type EqPresetId =
 
 export type ReverbMode = 'off' | 'room' | 'hall' | 'naat';
 
-export type LoudnessTarget = -14 | -16;
+export type LoudnessTarget = -14 | -16 | -18;
+
+export type LoudnessProfile = 'youtube' | 'spotify' | 'audible' | 'podcast' | 'off';
+
+export interface LoudnessSpec {
+  id: LoudnessProfile;
+  targetLufs: number | null;
+  ceilingDb: number;
+  label: string;
+  specText: string;
+}
 
 export interface AudioSettings {
   noiseClean: number; // 0 to 100
@@ -39,6 +49,7 @@ export interface AudioSettings {
   delayFeedback: number; // 0 to 80 %
   delayMix: number; // 0 to 100 %
   loudnessTarget: LoudnessTarget;
+  loudnessProfile: LoudnessProfile;
 
   // Silence + Trim
   silenceRemove: boolean;
@@ -50,6 +61,8 @@ export interface AudioSettings {
   deReverb: number; // 0 to 100
   humRemoval50: boolean;
   plosiveReduce: number; // 0 to 100
+  mouthClickRepair: boolean;
+  removeFillerWords: boolean;
 
   // Background Music
   bgMusicVolume: number; // 0 to 100
@@ -73,6 +86,27 @@ export interface SilenceRegion {
   end: number; // seconds
 }
 
+export interface FillerWordRegion {
+  word: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface TranscriptCue {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface NoiseStats {
+  beforeFloorDb: number;
+  afterFloorDb: number;
+  reductionDb: number;
+  beforeLufs: number;
+  afterLufs: number;
+}
+
 export interface BgMusicMeta {
   name: string;
   duration: number;
@@ -86,6 +120,8 @@ export interface AudioFileMeta {
   channels: number;
   sizeBytes?: number;
   isSample?: boolean;
+  isVideo?: boolean;
+  videoMime?: string;
 }
 
 export interface MeterData {
@@ -100,6 +136,18 @@ export type ExportFormat = 'wav' | 'mp3';
 export interface ReadyExport {
   format: ExportFormat;
   mimeType: 'audio/wav' | 'audio/mpeg';
+  blob: Blob;
+  url: string;
+  fileName: string;
+  fileSizeBytes: number;
+  beforeLufs?: number;
+  afterLufs?: number;
+}
+
+export interface ReadyVideoExport {
+  extension: 'mp4' | 'webm';
+  codecLabel: string;
+  mimeType: string;
   blob: Blob;
   url: string;
   fileName: string;

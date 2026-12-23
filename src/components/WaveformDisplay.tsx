@@ -4,6 +4,10 @@ import type { SilenceRegion } from '../types';
 
 interface WaveformDisplayProps {
   peaks: Float32Array;
+  cleanedPeaks?: Float32Array;
+  compareMode?: 'toggle' | 'sideBySide';
+  originalWaveLabel?: string;
+  cleanedWaveLabel?: string;
   duration: number;
   staticTime: number;
   isPlaying: boolean;
@@ -36,8 +40,77 @@ function downsamplePeaks(peaks: Float32Array, targetCount: number): Float32Array
   return out;
 }
 
+function drawBarsTrack(
+  ctx: CanvasRenderingContext2D,
+  bars: Float32Array,
+  width: number,
+  topY: number,
+  trackHeight: number,
+  playheadX: number,
+  isOriginalStyle: boolean,
+) {
+  const barCount = bars.length;
+  if (barCount === 0 || trackHeight <= 0) return;
+
+  const midY = topY + trackHeight / 2;
+  const step = width / barCount;
+  const barW = Math.max(1.8, step * 0.62);
+
+  // Subtle horizontal grid centerline
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, midY);
+  ctx.lineTo(width, midY);
+  ctx.stroke();
+
+  const playedGrad = ctx.createLinearGradient(0, midY - trackHeight * 0.44, 0, midY + trackHeight * 0.44);
+  if (isOriginalStyle) {
+    playedGrad.addColorStop(0, '#E2E8F0');
+    playedGrad.addColorStop(0.5, '#94A3B8');
+    playedGrad.addColorStop(1, '#CBD5E1');
+  } else {
+    playedGrad.addColorStop(0, '#FDE68A');
+    playedGrad.addColorStop(0.45, '#F5A524');
+    playedGrad.addColorStop(1, '#D97706');
+  }
+
+  const unplayedGrad = ctx.createLinearGradient(0, midY - trackHeight * 0.44, 0, midY + trackHeight * 0.44);
+  unplayedGrad.addColorStop(0, isOriginalStyle ? 'rgba(148, 163, 184, 0.34)' : 'rgba(226, 232, 240, 0.30)');
+  unplayedGrad.addColorStop(0.5, isOriginalStyle ? 'rgba(100, 116, 139, 0.22)' : 'rgba(148, 163, 184, 0.18)');
+  unplayedGrad.addColorStop(1, isOriginalStyle ? 'rgba(148, 163, 184, 0.28)' : 'rgba(203, 213, 225, 0.25)');
+
+  // Draw unplayed bars
+  ctx.fillStyle = unplayedGrad;
+  for (let i = 0; i < barCount; i++) {
+    const x = i * step + (step - barW) * 0.5;
+    if (x + barW * 0.5 <= playheadX) continue;
+    const amp = Math.max(0.045, bars[i]);
+    const barH = amp * (trackHeight * 0.84);
+    ctx.beginPath();
+    ctx.roundRect(x, midY - barH / 2, barW, barH, Math.min(2.5, barW / 2));
+    ctx.fill();
+  }
+
+  // Draw played bars
+  ctx.fillStyle = playedGrad;
+  for (let i = 0; i < barCount; i++) {
+    const x = i * step + (step - barW) * 0.5;
+    if (x + barW * 0.5 > playheadX) break;
+    const amp = Math.max(0.045, bars[i]);
+    const barH = amp * (trackHeight * 0.84);
+    ctx.beginPath();
+    ctx.roundRect(x, midY - barH / 2, barW, barH, Math.min(2.5, barW / 2));
+    ctx.fill();
+  }
+}
+
 export const WaveformDisplay = memo(function WaveformDisplay({
   peaks,
+  cleanedPeaks,
+  compareMode = 'toggle',
+  originalWaveLabel = 'Original',
+  cleanedWaveLabel = 'Cleaned',
   duration,
   staticTime,
   isPlaying,
@@ -59,7 +132,11 @@ export const WaveformDisplay = memo(function WaveformDisplay({
   const isDraggingRef = useRef(false);
   const sizeRef = useRef({ width: 0, height: 0, dpr: 1 });
   const downsampledRef = useRef<Float32Array>(new Float32Array(0));
+  const downsampledCleanRef = useRef<Float32Array>(new Float32Array(0));
   const rafRef = useRef<number | null>(null);
+
+  const hasCleaned = Boolean(cleanedPeaks && cleanedPeaks.length > 0);
+  const showSideBySide = compareMode === 'sideBySide' && hasCleaned && hasAudio;
 
   const drawFrame = useCallback((timeSec: number) => {
     const canvas = canvasRef.current;
@@ -74,18 +151,15 @@ export const WaveformDisplay = memo(function WaveformDisplay({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const midY = height / 2;
-
-    // Subtle horizontal grid centerline
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(width, midY);
-    ctx.stroke();
-
     if (!hasAudio || peaks.length === 0) {
-      // Quiet studio placeholder silhouette
+      const midY = height / 2;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(width, midY);
+      ctx.stroke();
+
       const bars = Math.max(36, Math.floor(width / 6.5));
       const gap = width / bars;
       ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
@@ -102,57 +176,38 @@ export const WaveformDisplay = memo(function WaveformDisplay({
       return;
     }
 
-    const bars = downsampledRef.current;
-    const barCount = bars.length;
-    if (barCount === 0) {
+    const origBars = downsampledRef.current;
+    const cleanBars = downsampledCleanRef.current;
+    if (origBars.length === 0) {
       ctx.restore();
       return;
     }
 
     const progress = duration > 0 ? Math.max(0, Math.min(1, timeSec / duration)) : 0;
     const playheadX = progress * width;
-    const step = width / barCount;
-    const barW = Math.max(1.8, step * 0.62);
 
-    // Build reusable vertical gradients
-    const playedGrad = ctx.createLinearGradient(0, midY - height * 0.44, 0, midY + height * 0.44);
-    if (bypass) {
-      playedGrad.addColorStop(0, '#E2E8F0');
-      playedGrad.addColorStop(0.5, '#94A3B8');
-      playedGrad.addColorStop(1, '#CBD5E1');
+    if (showSideBySide && cleanBars.length > 0) {
+      const halfH = height / 2;
+      drawBarsTrack(ctx, origBars, width, 0, halfH, playheadX, true);
+      drawBarsTrack(ctx, cleanBars, width, halfH, halfH, playheadX, false);
+
+      // Subtle divider between Original and Cleaned tracks
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, halfH + 0.5);
+      ctx.lineTo(width, halfH + 0.5);
+      ctx.stroke();
+
+      // Track labels
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+      ctx.fillText(originalWaveLabel.toUpperCase(), 10, 14);
+      ctx.fillStyle = 'rgba(252, 211, 77, 0.92)';
+      ctx.fillText(cleanedWaveLabel.toUpperCase(), 10, halfH + 14);
     } else {
-      playedGrad.addColorStop(0, '#FDE68A');
-      playedGrad.addColorStop(0.45, '#F5A524');
-      playedGrad.addColorStop(1, '#D97706');
-    }
-
-    const unplayedGrad = ctx.createLinearGradient(0, midY - height * 0.44, 0, midY + height * 0.44);
-    unplayedGrad.addColorStop(0, bypass ? 'rgba(148, 163, 184, 0.34)' : 'rgba(226, 232, 240, 0.30)');
-    unplayedGrad.addColorStop(0.5, bypass ? 'rgba(100, 116, 139, 0.22)' : 'rgba(148, 163, 184, 0.18)');
-    unplayedGrad.addColorStop(1, bypass ? 'rgba(148, 163, 184, 0.28)' : 'rgba(203, 213, 225, 0.25)');
-
-    // Draw unplayed bars
-    ctx.fillStyle = unplayedGrad;
-    for (let i = 0; i < barCount; i++) {
-      const x = i * step + (step - barW) * 0.5;
-      if (x + barW * 0.5 <= playheadX) continue;
-      const amp = Math.max(0.045, bars[i]);
-      const barH = amp * (height * 0.84);
-      ctx.beginPath();
-      ctx.roundRect(x, midY - barH / 2, barW, barH, Math.min(2.5, barW / 2));
-      ctx.fill();
-    }
-
-    // Draw played bars with crisp accent gradient
-    ctx.fillStyle = playedGrad;
-    for (let i = 0; i < barCount; i++) {
-      const x = i * step + (step - barW) * 0.5;
-      if (x + barW * 0.5 > playheadX) break;
-      const amp = Math.max(0.045, bars[i]);
-      const barH = amp * (height * 0.84);
-      ctx.beginPath();
-      ctx.roundRect(x, midY - barH / 2, barW, barH, Math.min(2.5, barW / 2));
-      ctx.fill();
+      const activeBars = !bypass && hasCleaned && cleanBars.length > 0 ? cleanBars : origBars;
+      drawBarsTrack(ctx, activeBars, width, 0, height, playheadX, bypass);
     }
 
     // Draw detected silence bands when auto silence removal is enabled
@@ -217,29 +272,42 @@ export const WaveformDisplay = memo(function WaveformDisplay({
     // Soft playhead glow
     const glowGrad = ctx.createLinearGradient(Math.max(0, playheadX - 24), 0, playheadX + 2, 0);
     glowGrad.addColorStop(0, 'rgba(245, 165, 36, 0)');
-    glowGrad.addColorStop(1, bypass ? 'rgba(203, 213, 225, 0.16)' : 'rgba(245, 165, 36, 0.22)');
+    glowGrad.addColorStop(1, bypass && !showSideBySide ? 'rgba(203, 213, 225, 0.16)' : 'rgba(245, 165, 36, 0.22)');
     ctx.fillStyle = glowGrad;
     ctx.fillRect(Math.max(0, playheadX - 24), 0, Math.min(26, playheadX + 2), height);
 
     // Playhead cursor line + top cap
     ctx.save();
-    ctx.shadowColor = bypass ? 'rgba(226, 232, 240, 0.4)' : 'rgba(245, 165, 36, 0.75)';
+    ctx.shadowColor = bypass && !showSideBySide ? 'rgba(226, 232, 240, 0.4)' : 'rgba(245, 165, 36, 0.75)';
     ctx.shadowBlur = 8;
-    ctx.strokeStyle = bypass ? '#F1F5F9' : '#FCD34D';
+    ctx.strokeStyle = bypass && !showSideBySide ? '#F1F5F9' : '#FCD34D';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(playheadX, 5);
     ctx.lineTo(playheadX, height - 5);
     ctx.stroke();
 
-    ctx.fillStyle = bypass ? '#F1F5F9' : '#FCD34D';
+    ctx.fillStyle = bypass && !showSideBySide ? '#F1F5F9' : '#FCD34D';
     ctx.beginPath();
     ctx.arc(playheadX, 6, 4, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     ctx.restore();
-  }, [peaks, duration, bypass, hasAudio, trimStart, trimEnd, silenceRegions, silenceRemove]);
+  }, [
+    peaks,
+    hasCleaned,
+    showSideBySide,
+    originalWaveLabel,
+    cleanedWaveLabel,
+    duration,
+    bypass,
+    hasAudio,
+    trimStart,
+    trimEnd,
+    silenceRegions,
+    silenceRemove,
+  ]);
 
   // Resize observer & peak downsampling
   useEffect(() => {
@@ -266,6 +334,9 @@ export const WaveformDisplay = memo(function WaveformDisplay({
 
       const targetBars = Math.max(48, Math.min(peaks.length || 200, Math.floor(width / 4.8)));
       downsampledRef.current = downsamplePeaks(peaks, targetBars);
+      downsampledCleanRef.current = cleanedPeaks && cleanedPeaks.length > 0
+        ? downsamplePeaks(cleanedPeaks, targetBars)
+        : new Float32Array(0);
       drawFrame(isPlaying ? getCurrentTime() : staticTime);
     };
 
@@ -273,7 +344,7 @@ export const WaveformDisplay = memo(function WaveformDisplay({
     const ro = new ResizeObserver(updateSize);
     ro.observe(container);
     return () => ro.disconnect();
-  }, [peaks, drawFrame, isPlaying, staticTime, getCurrentTime]);
+  }, [peaks, cleanedPeaks, drawFrame, isPlaying, staticTime, getCurrentTime]);
 
   // Imperative 60fps RAF playhead animation (zero React re-renders per frame!)
   useEffect(() => {
@@ -389,7 +460,7 @@ export const WaveformDisplay = memo(function WaveformDisplay({
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
         }}
-        className={`relative h-28 sm:h-32 w-full rounded-xl bg-[#080A0F]/90 border border-white/[0.06] select-none touch-none overflow-hidden transition-colors ${
+        className={`relative ${showSideBySide ? 'h-48 sm:h-52' : 'h-28 sm:h-32'} w-full rounded-xl bg-[#080A0F]/90 border border-white/[0.06] select-none touch-none overflow-hidden transition-[height,border-color] duration-200 ${
           hasAudio ? 'cursor-pointer hover:border-[#F5A524]/30' : 'cursor-default'
         } focus-visible:outline-2 focus-visible:outline-[#F5A524] focus-visible:outline-offset-2`}
       >

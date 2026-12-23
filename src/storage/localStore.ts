@@ -5,6 +5,7 @@ import type {
   EqPresetId,
   ExportFormat,
   Language,
+  LoudnessProfile,
   LoudnessTarget,
   PresetId,
   ReverbMode,
@@ -31,6 +32,8 @@ export interface StoredSourceAudio {
   duration?: number;
   sampleRate?: number;
   channels?: number;
+  isVideo?: boolean;
+  videoMime?: string;
 }
 
 export interface StoredBgMusic {
@@ -48,6 +51,8 @@ export interface StoredExportAudio {
   mimeType: 'audio/wav' | 'audio/mpeg';
   fileName: string;
   fileSizeBytes: number;
+  beforeLufs?: number;
+  afterLufs?: number;
   savedAt: number;
 }
 
@@ -219,7 +224,16 @@ export function sanitizeSettings(raw: unknown): AudioSettings {
     ? s.eqBands.map((b) => clampNum(b, 0, -12, 12))
     : [...DEFAULT_SETTINGS.eqBands];
 
-  const loudnessTarget: LoudnessTarget = s.loudnessTarget === -16 ? -16 : -14;
+  const loudnessTarget: LoudnessTarget =
+    s.loudnessTarget === -18 ? -18 : s.loudnessTarget === -16 ? -16 : -14;
+  const validProfiles: LoudnessProfile[] = ['youtube', 'spotify', 'audible', 'podcast', 'off'];
+  const loudnessProfile: LoudnessProfile = validProfiles.includes(s.loudnessProfile as LoudnessProfile)
+    ? (s.loudnessProfile as LoudnessProfile)
+    : loudnessTarget === -18
+    ? 'audible'
+    : loudnessTarget === -16
+    ? 'podcast'
+    : 'youtube';
   const reverbMode: ReverbMode = VALID_REVERB_MODES.includes(s.reverbMode as ReverbMode)
     ? (s.reverbMode as ReverbMode)
     : DEFAULT_SETTINGS.reverbMode;
@@ -243,6 +257,7 @@ export function sanitizeSettings(raw: unknown): AudioSettings {
     delayFeedback: clampNum(s.delayFeedback, DEFAULT_SETTINGS.delayFeedback, 0, 80),
     delayMix: clampNum(s.delayMix, DEFAULT_SETTINGS.delayMix, 0, 100),
     loudnessTarget,
+    loudnessProfile,
     silenceRemove: typeof s.silenceRemove === 'boolean' ? s.silenceRemove : DEFAULT_SETTINGS.silenceRemove,
     silenceSensitivity: clampNum(s.silenceSensitivity, DEFAULT_SETTINGS.silenceSensitivity, 0, 100),
     trimStart: clampNum(s.trimStart, DEFAULT_SETTINGS.trimStart, 0, 36000),
@@ -250,6 +265,8 @@ export function sanitizeSettings(raw: unknown): AudioSettings {
     deReverb: clampNum(s.deReverb, DEFAULT_SETTINGS.deReverb, 0, 100),
     humRemoval50: typeof s.humRemoval50 === 'boolean' ? s.humRemoval50 : DEFAULT_SETTINGS.humRemoval50,
     plosiveReduce: clampNum(s.plosiveReduce, DEFAULT_SETTINGS.plosiveReduce, 0, 100),
+    mouthClickRepair: typeof s.mouthClickRepair === 'boolean' ? s.mouthClickRepair : DEFAULT_SETTINGS.mouthClickRepair,
+    removeFillerWords: typeof s.removeFillerWords === 'boolean' ? s.removeFillerWords : DEFAULT_SETTINGS.removeFillerWords,
     bgMusicVolume: clampNum(s.bgMusicVolume, DEFAULT_SETTINGS.bgMusicVolume, 0, 100),
     bgDucking: typeof s.bgDucking === 'boolean' ? s.bgDucking : DEFAULT_SETTINGS.bgDucking,
     bgDuckAmount: clampNum(s.bgDuckAmount, DEFAULT_SETTINGS.bgDuckAmount, 0, 100),

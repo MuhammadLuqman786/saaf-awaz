@@ -1,4 +1,4 @@
-import type { EqPresetId, Language, PresetId, ReverbMode } from './types';
+import type { EqPresetId, Language, LoudnessProfile, PresetId, ReverbMode } from './types';
 
 export interface Translations {
   brand: string;
@@ -57,6 +57,38 @@ export interface Translations {
   meterLufs: string;
   meterClip: string;
 
+  // Studio Clean & real noise stats
+  studioCleanBtn: string;
+  studioCleanDesc: string;
+  studioCleanActive: string;
+  studioCleanRevert: string;
+  studioCleanProgressTitle: string;
+  studioCleanHonestNote: string;
+  studioCleanError: string;
+  noiseStatsTitle: string;
+  noiseBeforeLabel: string;
+  noiseAfterLabel: string;
+  noiseReducedLabel: string;
+  lufsBeforeLabel: string;
+  lufsAfterLabel: string;
+  waveformSingle: string;
+  waveformSideBySide: string;
+  originalWaveLabel: string;
+  cleanedWaveLabel: string;
+
+  // Video support
+  videoPreviewLabel: string;
+  videoAudioOnlyNote: string;
+  exportVideoTitle: string;
+  exportVideoBtn: string;
+  exportVideoCancelBtn: string;
+  exportVideoRealtimeNote: string;
+  exportVideoReady: string;
+  exportVideoUnsupported: string;
+  exportVideoError: string;
+  exportVideoRendering: string;
+  detectedFormatLabel: string;
+
   // Presets
   presetsTitle: string;
   presetsSubtitle: string;
@@ -105,6 +137,7 @@ export interface Translations {
   lufs14Desc: string;
   lufs16Title: string;
   lufs16Desc: string;
+  loudnessProfiles: Record<LoudnessProfile, { label: string; desc: string }>;
   selectedLabel: string;
   limiterNote: string;
   exportWavBtn: string;
@@ -166,6 +199,12 @@ export interface Translations {
   humOff: string;
   plosiveLabel: string;
   plosiveDesc: string;
+  mouthClickLabel: string;
+  mouthClickDesc: string;
+  fillerWordsLabel: string;
+  fillerWordsDesc: string;
+  fillerDisabledHint: string;
+  fillerFoundCount: string;
 
   // 3. Background Music
   bgMusicTitle: string;
@@ -230,6 +269,9 @@ export interface Translations {
   captionsStopBtn: string;
   captionsClearBtn: string;
   captionsDownloadSrt: string;
+  captionsDownloadVtt: string;
+  captionsEditHint: string;
+  captionsCuePlaceholder: string;
   captionsListening: string;
   captionsEmpty: string;
   captionsPermError: string;
@@ -281,10 +323,10 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     langEnglish: 'English',
     langRoman: 'Roman Urdu',
 
-    openAudio: 'Open Audio File',
+    openAudio: 'Open Audio / MP4 File',
     changeAudio: 'Choose Another File',
-    dropHint: 'Or drag and drop an audio file here',
-    formatsSupported: 'Supports MP3, WAV, M4A, OGG',
+    dropHint: 'Or drag and drop an audio or video file here',
+    formatsSupported: 'Supports MP3, WAV, FLAC, M4A, OGG & MP4/MOV/WebM video',
     sampleVoiceBtn: 'Try Sample Voice',
     sampleVoiceLoaded: 'Sample Voice Recording (With background fan noise)',
     durationLabel: 'Duration',
@@ -292,7 +334,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     channelsLabel: 'Channels',
     mono: 'Mono',
     stereo: 'Stereo',
-    decodingError: 'Could not decode this audio file. Please try another MP3, WAV, M4A, or OGG file.',
+    decodingError: 'Could not decode this audio or video file. Please try another MP3, WAV, FLAC, M4A, OGG, MP4, MOV, or WebM file.',
     restoredFileNote: 'Previous file restored',
     restoringFile: 'Restoring previous file...',
     backgroundDecoding: 'Preparing audio...',
@@ -319,6 +361,36 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     meterPeak: 'Peak',
     meterLufs: 'Approx LUFS',
     meterClip: 'Hot!',
+
+    studioCleanBtn: 'Studio Clean',
+    studioCleanDesc: '3-pass per-band STFT noise isolation, traffic/hum suppression, smooth VAD-gated expansion between words, de-reverb, and broadcast loudness restoration — 100% local.',
+    studioCleanActive: 'Studio Clean active',
+    studioCleanRevert: 'Revert to Original',
+    studioCleanProgressTitle: 'Running Studio Clean',
+    studioCleanHonestNote: 'Uses pure-JS multi-stage DSP (3-pass Wiener spectral gating + per-band over-subtraction + VAD-gated expansion + voice compression/loudness recovery). No cloud upload or external AI model.',
+    studioCleanError: 'Studio Clean failed to process this file. Please try again.',
+    noiseStatsTitle: 'Measured Noise Floor & Loudness',
+    noiseBeforeLabel: 'Before floor',
+    noiseAfterLabel: 'After floor',
+    noiseReducedLabel: 'Noise reduced by',
+    lufsBeforeLabel: 'Before LUFS',
+    lufsAfterLabel: 'After LUFS',
+    waveformSingle: 'Single View',
+    waveformSideBySide: 'Side by Side',
+    originalWaveLabel: 'Original',
+    cleanedWaveLabel: 'Cleaned',
+
+    videoPreviewLabel: 'Synced Video Preview',
+    videoAudioOnlyNote: 'Audio is cleaned live inside the preview. Export cleaned video below, or export audio only (WAV / MP3).',
+    exportVideoTitle: 'Export Cleaned Video',
+    exportVideoBtn: 'Export Cleaned Video',
+    exportVideoCancelBtn: 'Cancel',
+    exportVideoRealtimeNote: 'Real-time browser recording (1x playback speed) using Canvas + Web Audio + MediaRecorder — keep this tab visible while exporting.',
+    exportVideoReady: 'Cleaned video ready! Tap the green button below to save it.',
+    exportVideoUnsupported: 'This browser does not support MediaRecorder video export. You can still download the cleaned audio as WAV or MP3.',
+    exportVideoError: 'Video export failed or was interrupted. Please retry or download cleaned audio (WAV / MP3).',
+    exportVideoRendering: 'Recording cleaned video in real time...',
+    detectedFormatLabel: 'Output container',
 
     presetsTitle: 'One-Tap Presets',
     presetsSubtitle: 'Pick a creator profile — every control updates instantly.',
@@ -404,8 +476,15 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     lufs14Desc: 'YouTube, TikTok & Reels target',
     lufs16Title: '-16 LUFS',
     lufs16Desc: 'Podcast & long-form target',
+    loudnessProfiles: {
+      youtube: { label: 'YouTube', desc: '-14 LUFS · -1 dBTP' },
+      spotify: { label: 'Spotify', desc: '-14 LUFS · -1 dBTP' },
+      podcast: { label: 'Podcast', desc: '-16 LUFS · -1 dBTP' },
+      audible: { label: 'Audible', desc: '-18 LUFS · -3 dBTP' },
+      off: { label: 'Off', desc: 'Keep raw dynamics' },
+    },
     selectedLabel: 'Selected',
-    limiterNote: 'A -1 dB true-peak style limiter is automatically applied on export.',
+    limiterNote: 'A 4x oversampled true-peak limiter is applied on export to match the selected ceiling (skipped when Off).',
     exportWavBtn: 'Export WAV',
     exportMp3Btn: 'Export MP3',
     exportNeedAudio: 'Load an audio file or try the sample voice first.',
@@ -461,6 +540,12 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     humOff: 'Off',
     plosiveLabel: 'Plosive (P/B) Reduction',
     plosiveDesc: 'Soften harsh "P" and "B" mic air bursts with a tight low-shelf cut.',
+    mouthClickLabel: 'Mouth-Click / Pop Repair',
+    mouthClickDesc: 'Detect sharp saliva clicks and lip smacks and repair them with linear interpolation (applied on Studio Clean & export).',
+    fillerWordsLabel: 'Remove filler words (um, uh)',
+    fillerWordsDesc: 'Automatically cut timed "um", "uh", "erm", and "hmm" cues with short 12 ms crossfades on export.',
+    fillerDisabledHint: 'Disabled until you capture or add timed lines in the Captions tab.',
+    fillerFoundCount: 'filler cues detected',
 
     bgMusicTitle: 'Background Music (Looped)',
     bgMusicDesc: 'Load a second track to loop under your voice during preview and export mix.',
@@ -490,7 +575,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     batchFormatLabel: 'Output Format',
     batchProcessBtn: 'Process All Files',
     batchProcessingBtn: 'Processing...',
-    batchEmpty: 'Queue is empty. Select multiple MP3, WAV, M4A, or OGG files to start.',
+    batchEmpty: 'Queue is empty. Select multiple MP3, WAV, FLAC, M4A, or OGG files to start.',
     batchStatusQueued: 'Queued',
     batchStatusProcessing: 'Processing',
     batchStatusDone: 'Ready',
@@ -520,6 +605,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     captionsStopBtn: 'Stop Mic',
     captionsClearBtn: 'Clear',
     captionsDownloadSrt: 'Download SRT',
+    captionsDownloadVtt: 'Download VTT',
+    captionsEditHint: 'Edit any cue text below to fix typos or type "um"/"uh" for filler removal.',
+    captionsCuePlaceholder: 'Edit caption text...',
     captionsListening: 'Listening... speak into your microphone.',
     captionsEmpty: 'Start the mic and speak — captured lines appear here with timestamps.',
     captionsPermError: 'Microphone permission denied or speech recognition stopped.',
@@ -607,10 +695,10 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     langEnglish: 'English',
     langRoman: 'Roman Urdu',
 
-    openAudio: 'Audio File Kholein',
+    openAudio: 'Audio / MP4 File Kholein',
     changeAudio: 'Doosri File Chunein',
-    dropHint: 'Ya file yahan drag kar ke chhorein',
-    formatsSupported: 'MP3, WAV, M4A, OGG support hai',
+    dropHint: 'Ya audio ya video file yahan drag kar ke chhorein',
+    formatsSupported: 'MP3, WAV, FLAC, M4A, OGG aur MP4/MOV/WebM video support hai',
     sampleVoiceBtn: 'Sample Voice Test',
     sampleVoiceLoaded: 'Sample Awaz (Pankhay ke shor ke sath)',
     durationLabel: 'Muddat',
@@ -618,7 +706,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     channelsLabel: 'Channels',
     mono: 'Mono',
     stereo: 'Stereo',
-    decodingError: 'Yeh audio file khul nahi saki. Koi aur MP3, WAV, M4A ya OGG try karein.',
+    decodingError: 'Yeh audio ya video file khul nahi saki. Koi aur MP3, WAV, FLAC, M4A, OGG, MP4, MOV ya WebM try karein.',
     restoredFileNote: 'Pichli file wapas load ho gayi',
     restoringFile: 'Pichli file wapas load ho rahi hai...',
     backgroundDecoding: 'Audio tayar ho rahi hai...',
@@ -645,6 +733,36 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     meterPeak: 'Peak',
     meterLufs: 'Approx LUFS',
     meterClip: 'Tez!',
+
+    studioCleanBtn: 'Studio Clean',
+    studioCleanDesc: '3-pass per-band STFT noise isolation, traffic/hum suppression, VAD-gated expansion (lafzon ke darmiyan gehri khamoshi), de-reverb aur broadcast loudness recovery — 100% browser mein.',
+    studioCleanActive: 'Studio Clean on hai',
+    studioCleanRevert: 'Asli Par Wapas Jayein',
+    studioCleanProgressTitle: 'Studio Clean chal raha hai',
+    studioCleanHonestNote: 'Yeh pure-JS multi-stage DSP (3-pass Wiener spectral gating + per-band over-subtraction + VAD-gated expansion + voice compression/loudness recovery) hai — koi cloud upload ya fake AI model nahi.',
+    studioCleanError: 'Studio Clean is file par mukammal nahi ho saka. Dobara koshish karein.',
+    noiseStatsTitle: 'Asli Noise Floor aur Loudness Measurement',
+    noiseBeforeLabel: 'Pehle noise floor',
+    noiseAfterLabel: 'Baad mein floor',
+    noiseReducedLabel: 'Shor kam hua',
+    lufsBeforeLabel: 'Before LUFS',
+    lufsAfterLabel: 'After LUFS',
+    waveformSingle: 'Single View',
+    waveformSideBySide: 'Side by Side',
+    originalWaveLabel: 'Asli (Original)',
+    cleanedWaveLabel: 'Saaf (Cleaned)',
+
+    videoPreviewLabel: 'Synced Video Preview',
+    videoAudioOnlyNote: 'Preview mein saaf awaz live sunai deti hai. Neechay se cleaned video export karein ya sirf WAV/MP3 audio save karein.',
+    exportVideoTitle: 'Cleaned Video Export Karein',
+    exportVideoBtn: 'Cleaned Video Export',
+    exportVideoCancelBtn: 'Cancel',
+    exportVideoRealtimeNote: 'Real-time browser recording (1x speed) Canvas + Web Audio + MediaRecorder se — export ke dauran yeh tab khuli rakhein.',
+    exportVideoReady: 'Cleaned video taiyar hai! Save karne ke liye neechay bare hare button par tap karein.',
+    exportVideoUnsupported: 'Is browser mein MediaRecorder video export support nahi hai. Sirf saaf audio (WAV / MP3) phir bhi download kar sakte hain.',
+    exportVideoError: 'Video export mein masla aaya ya rok diya gaya. Dobara try karein ya WAV/MP3 download karein.',
+    exportVideoRendering: 'Real-time mein cleaned video record ho rahi hai...',
+    detectedFormatLabel: 'Output format',
 
     presetsTitle: 'One-Tap Presets',
     presetsSubtitle: 'Apni recording ki qisam chunein — sab controls khud set ho jayenge.',
@@ -730,8 +848,15 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     lufs14Desc: 'YouTube, TikTok aur Reels ke liye',
     lufs16Title: '-16 LUFS',
     lufs16Desc: 'Podcast aur lambi audio ke liye',
+    loudnessProfiles: {
+      youtube: { label: 'YouTube', desc: '-14 LUFS · -1 dBTP' },
+      spotify: { label: 'Spotify', desc: '-14 LUFS · -1 dBTP' },
+      podcast: { label: 'Podcast', desc: '-16 LUFS · -1 dBTP' },
+      audible: { label: 'Audible', desc: '-18 LUFS · -3 dBTP' },
+      off: { label: 'Off', desc: 'Original dynamics' },
+    },
     selectedLabel: 'Muntakhib',
-    limiterNote: '-1 dB true-peak style limiter export ke waqt khud lag jata hai.',
+    limiterNote: 'Export par 4x true-peak limiter selected ceiling ke mutabiq lagta hai (Off mein band rehta hai).',
     exportWavBtn: 'WAV Download',
     exportMp3Btn: 'MP3 Download',
     exportNeedAudio: 'Pehle koi audio file kholein ya Sample Voice Test chalayein.',
@@ -787,6 +912,12 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     humOff: 'Off',
     plosiveLabel: 'Plosive (P/B) Kam Karein',
     plosiveDesc: 'Mic par "P" aur "B" ki phook/dhap ko low-shelf se narm karein.',
+    mouthClickLabel: 'Mouth-Click / Pop Repair',
+    mouthClickDesc: 'Halki lip clicks aur pop transients ko pehchan kar interpolate karta hai (Studio Clean & export par).',
+    fillerWordsLabel: 'Filler words hatayein (um, uh)',
+    fillerWordsDesc: 'Timed transcript mein "um", "uh", "erm", "hmm" hisson ko 12 ms crossfade ke sath kaat deta hai.',
+    fillerDisabledHint: 'Yeh option tab chalega jab Captions tab mein timed lines maujood hon.',
+    fillerFoundCount: 'filler cues mile',
 
     bgMusicTitle: 'Background Music (Loop)',
     bgMusicDesc: 'Doosri audio file lagayein jo voice ke peechhe loop ho aur export mein mix ho.',
@@ -816,7 +947,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     batchFormatLabel: 'Output Format',
     batchProcessBtn: 'Sab Process Karein',
     batchProcessingBtn: 'Process Ho Rahi Hain...',
-    batchEmpty: 'Abhi queue khali hai. Multiple MP3/WAV/M4A/OGG files chunein.',
+    batchEmpty: 'Abhi queue khali hai. Multiple MP3/WAV/FLAC/M4A/OGG files chunein.',
     batchStatusQueued: 'Qataar mein',
     batchStatusProcessing: 'Ban rahi hai',
     batchStatusDone: 'Taiyar',
@@ -846,6 +977,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     captionsStopBtn: 'Mic Rokein',
     captionsClearBtn: 'Saaf Karein',
     captionsDownloadSrt: 'SRT Download',
+    captionsDownloadVtt: 'VTT Download',
+    captionsEditHint: 'Kisi bhi line ka text edit karein — "um"/"uh" likhne se filler removal bhi detect kar sakta hai.',
+    captionsCuePlaceholder: 'Caption text edit karein...',
     captionsListening: 'Sun raha hai... ab mic mein bolein.',
     captionsEmpty: 'Mic start karein aur bolein — har line timestamp ke sath yahan aayegi.',
     captionsPermError: 'Microphone permission nahi mili ya speech recognition ruk gaya.',

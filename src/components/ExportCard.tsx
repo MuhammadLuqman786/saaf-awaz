@@ -5,33 +5,61 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Film,
   Loader2,
   RotateCcw,
+  X,
 } from 'lucide-react';
 import { formatBytes } from '../audio/dsp';
 import type { Translations } from '../i18n';
-import type { ExportFormat, ExportState, LoudnessTarget, ReadyExport } from '../types';
+import { LOUDNESS_PROFILE_ORDER, LOUDNESS_PROFILES } from '../presets';
+import type {
+  ExportFormat,
+  ExportState,
+  LoudnessProfile,
+  ReadyExport,
+  ReadyVideoExport,
+} from '../types';
+
+export interface VideoExportUiState {
+  status: 'idle' | 'rendering' | 'done' | 'error';
+  progress: number;
+  errorMessage: string | null;
+}
 
 interface ExportCardProps {
-  loudnessTarget: LoudnessTarget;
+  loudnessProfile: LoudnessProfile;
   hasAudio: boolean;
   exportState: ExportState;
   readyExport: ReadyExport | null;
+  isVideo?: boolean;
+  detectedVideoFormat?: { label: string; extension: 'mp4' | 'webm'; supported: boolean } | null;
+  videoExportState?: VideoExportUiState;
+  readyVideoExport?: ReadyVideoExport | null;
   t: Translations;
-  onChangeLoudness: (target: LoudnessTarget) => void;
+  onChangeLoudnessProfile: (profile: LoudnessProfile) => void;
   onExport: (format: ExportFormat) => void;
+  onExportVideo?: () => void;
+  onCancelVideoExport?: () => void;
 }
 
 export const ExportCard = memo(function ExportCard({
-  loudnessTarget,
+  loudnessProfile,
   hasAudio,
   exportState,
   readyExport,
+  isVideo = false,
+  detectedVideoFormat = null,
+  videoExportState,
+  readyVideoExport = null,
   t,
-  onChangeLoudness,
+  onChangeLoudnessProfile,
   onExport,
+  onExportVideo,
+  onCancelVideoExport,
 }: ExportCardProps) {
   const isBusy = exportState.status === 'rendering' || exportState.status === 'encoding';
+  const isVideoBusy = videoExportState?.status === 'rendering';
   const stageIndex =
     exportState.status === 'rendering'
       ? 0
@@ -53,41 +81,39 @@ export const ExportCard = memo(function ExportCard({
         <p className="text-sm text-[#98A2B3] mt-0.5">{t.exportSubtitle}</p>
       </div>
 
-      {/* Loudness Target Selector */}
+      {/* 5-Profile Loudness Target Selector */}
       <div>
         <div className="text-sm font-medium text-[#E4E7EC] mb-2.5">
           {t.loudnessTargetLabel}
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {([
-            { target: -14 as LoudnessTarget, title: t.lufs14Title, desc: t.lufs14Desc },
-            { target: -16 as LoudnessTarget, title: t.lufs16Title, desc: t.lufs16Desc },
-          ]).map((opt) => {
-            const active = loudnessTarget === opt.target;
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          {LOUDNESS_PROFILE_ORDER.map((profileId) => {
+            const spec = LOUDNESS_PROFILES[profileId];
+            const copy = t.loudnessProfiles[profileId];
+            const active = loudnessProfile === profileId;
             return (
               <button
-                key={opt.target}
+                key={profileId}
                 type="button"
                 aria-pressed={active}
-                onClick={() => onChangeLoudness(opt.target)}
-                className={`studio-btn text-left rounded-xl p-4 min-h-[68px] cursor-pointer border ${
+                onClick={() => onChangeLoudnessProfile(profileId)}
+                className={`studio-btn text-left rounded-xl p-3.5 min-h-[72px] cursor-pointer border flex flex-col justify-between ${
                   active
                     ? 'bg-gradient-to-br from-[#2B2112]/90 to-[#191611]/90 border-[#F5A524]/85 shadow-[0_0_0_1px_rgba(245,165,36,0.28)]'
                     : 'bg-white/[0.03] border-white/[0.08] hover:bg-white/[0.07]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-base font-semibold tabular-nums text-[#F2F4F7]">
-                    {opt.title}
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-sm font-semibold text-[#F2F4F7] truncate">
+                    {copy.label}
                   </span>
                   {active && (
-                    <span className="studio-pop flex items-center gap-1 text-xs font-medium text-[#F5A524]">
-                      <Check className="w-3.5 h-3.5 stroke-[2.6]" />
-                      {t.selectedLabel}
-                    </span>
+                    <Check className="w-3.5 h-3.5 stroke-[2.6] text-[#F5A524] shrink-0" />
                   )}
                 </div>
-                <div className="text-xs text-[#98A2B3] mt-1">{opt.desc}</div>
+                <div className="font-mono text-[11px] tabular-nums text-[#98A2B3] mt-1">
+                  {spec.specText || copy.desc}
+                </div>
               </button>
             );
           })}
@@ -95,7 +121,7 @@ export const ExportCard = memo(function ExportCard({
         <p className="text-xs text-[#8592A6] mt-2.5">{t.limiterNote}</p>
       </div>
 
-      {/* Export Render Trigger Buttons */}
+      {/* Export Audio Trigger Buttons */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <button
           type="button"
@@ -179,7 +205,7 @@ export const ExportCard = memo(function ExportCard({
         </div>
       )}
 
-      {/* Persistent User-Gesture Download Panel */}
+      {/* Persistent User-Gesture Audio Download Panel */}
       {readyExport && (
         <div className="studio-toast rounded-2xl bg-gradient-to-br from-[#0F2118]/95 to-[#0B1711]/95 border border-[#2F7A53]/80 p-5 flex flex-col gap-4 shadow-[0_14px_32px_-16px_rgba(74,222,128,0.28)]">
           <div className="flex items-start gap-3">
@@ -196,12 +222,19 @@ export const ExportCard = memo(function ExportCard({
                 {readyExport.format.toUpperCase()}
                 <span aria-hidden="true" className="mx-1.5 text-[#5D9B76]">·</span>
                 {t.fileSizeLabel}: {formatBytes(readyExport.fileSizeBytes)}
+                {typeof readyExport.beforeLufs === 'number' && typeof readyExport.afterLufs === 'number' && (
+                  <>
+                    <span aria-hidden="true" className="mx-1.5 text-[#5D9B76]">·</span>
+                    <span>
+                      {readyExport.beforeLufs.toFixed(1)} → {readyExport.afterLufs.toFixed(1)} LUFS
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-            {/* Primary real <a href download> button with gentle pulse glow */}
             <a
               href={readyExport.url}
               download={readyExport.fileName}
@@ -214,7 +247,6 @@ export const ExportCard = memo(function ExportCard({
               </span>
             </a>
 
-            {/* Fallback link for browsers/iframes that block blob downloads */}
             <a
               href={readyExport.url}
               target="_blank"
@@ -247,6 +279,120 @@ export const ExportCard = memo(function ExportCard({
               <RotateCcw className="w-3.5 h-3.5" />
               <span>{t.retryExport}</span>
             </button>
+          )}
+        </div>
+      )}
+
+      {/* Cleaned Video Export Panel (shown whenever a video file is loaded) */}
+      {isVideo && (
+        <div className="border-t border-white/[0.08] pt-5 flex flex-col gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-display font-semibold text-[#F2F4F7] flex items-center gap-2">
+                <Film className="w-4 h-4 text-[#F5A524]" />
+                <span>{t.exportVideoTitle}</span>
+              </h3>
+              <p className="text-xs text-[#98A2B3] mt-0.5">{t.exportVideoRealtimeNote}</p>
+              {detectedVideoFormat?.supported && (
+                <p className="text-xs font-mono text-[#FCD34D] mt-1">
+                  {t.detectedFormatLabel}: {detectedVideoFormat.label} (.{detectedVideoFormat.extension})
+                </p>
+              )}
+            </div>
+
+            {detectedVideoFormat?.supported && onExportVideo && (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={!hasAudio || isBusy || isVideoBusy}
+                  onClick={onExportVideo}
+                  className="studio-btn min-h-[48px] px-5 rounded-xl text-sm font-semibold bg-white/[0.08] hover:bg-white/[0.14] text-[#F2F4F7] border border-white/[0.16] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  {isVideoBusy ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#F5A524]" />
+                  ) : (
+                    <Film className="w-4 h-4 text-[#F5A524]" />
+                  )}
+                  <span>{t.exportVideoBtn}</span>
+                </button>
+                {isVideoBusy && onCancelVideoExport && (
+                  <button
+                    type="button"
+                    onClick={onCancelVideoExport}
+                    className="studio-btn min-h-[48px] px-3.5 rounded-xl text-xs font-semibold bg-[#221417] hover:bg-[#311B20] text-[#FCA5A5] border border-[#5B2932] flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t.exportVideoCancelBtn}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {!detectedVideoFormat?.supported && (
+            <div className="rounded-xl bg-[#271E10]/55 border border-[#F5A524]/30 px-4 py-3 text-xs text-[#FDE68A]">
+              {t.exportVideoUnsupported}
+            </div>
+          )}
+
+          {isVideoBusy && videoExportState && (
+            <div className="studio-toast rounded-xl bg-[#080A0F]/90 border border-white/[0.08] p-4 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#98A2B3]">{t.exportVideoRendering}</span>
+                <span className="font-mono tabular-nums text-[#F5A524] font-semibold">
+                  {videoExportState.progress}%
+                </span>
+              </div>
+              <div className="h-2.5 w-full rounded-full bg-[#1C222D] overflow-hidden">
+                <div
+                  className="progress-shimmer h-full bg-gradient-to-r from-[#D97706] via-[#F5A524] to-[#FCD34D] rounded-full transition-transform duration-150 ease-out origin-left"
+                  style={{ width: '100%', transform: `scaleX(${Math.max(0.04, videoExportState.progress / 100)})` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {videoExportState?.status === 'error' && videoExportState.errorMessage && (
+            <div className="studio-toast rounded-xl bg-[#221216]/95 border border-[#612B34] p-3.5 flex items-center gap-2.5 text-xs text-[#FCA5A5]">
+              <AlertCircle className="w-4 h-4 text-[#F87171] shrink-0" />
+              <span>{videoExportState.errorMessage}</span>
+            </div>
+          )}
+
+          {readyVideoExport && (
+            <div className="studio-toast rounded-2xl bg-gradient-to-br from-[#0F2118]/95 to-[#0B1711]/95 border border-[#2F7A53]/80 p-5 flex flex-col gap-3.5">
+              <div className="flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-[#4ADE80] shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#E8F9EE]">{t.exportVideoReady}</div>
+                  <div className="text-xs font-mono tabular-nums text-[#9DD3B2] mt-0.5 break-all">
+                    {readyVideoExport.fileName} · {readyVideoExport.codecLabel} · {formatBytes(readyVideoExport.fileSizeBytes)}
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <a
+                  href={readyVideoExport.url}
+                  download={readyVideoExport.fileName}
+                  type={readyVideoExport.mimeType}
+                  className="studio-btn download-ready-pulse sm:col-span-8 min-h-[52px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#4ADE80] to-[#34D399] hover:from-[#5FE690] hover:to-[#4ADE80] text-[#05180B] font-bold text-sm flex items-center justify-center gap-2 text-center"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t.downloadFileBtn} ({readyVideoExport.extension.toUpperCase()} · {formatBytes(readyVideoExport.fileSizeBytes)})
+                  </span>
+                </a>
+                <a
+                  href={readyVideoExport.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="studio-btn sm:col-span-4 min-h-[52px] px-4 py-2.5 rounded-xl bg-[#162C21] hover:bg-[#1E3B2D] text-[#D1F5DF] border border-[#2F6E4E] font-semibold text-sm flex items-center justify-center gap-2 text-center"
+                >
+                  <ExternalLink className="w-4 h-4 shrink-0" />
+                  <span>{t.openInNewTab}</span>
+                </a>
+              </div>
+            </div>
           )}
         </div>
       )}

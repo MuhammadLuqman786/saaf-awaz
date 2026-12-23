@@ -1,4 +1,50 @@
-import type { AudioSettings, EqPresetId, PresetId } from './types';
+import type { AudioSettings, EqPresetId, LoudnessProfile, LoudnessSpec, PresetId } from './types';
+
+export const LOUDNESS_PROFILES: Record<LoudnessProfile, LoudnessSpec> = {
+  youtube: {
+    id: 'youtube',
+    targetLufs: -14,
+    ceilingDb: -1.0,
+    label: 'YouTube',
+    specText: '-14 LUFS · -1 dBTP',
+  },
+  spotify: {
+    id: 'spotify',
+    targetLufs: -14,
+    ceilingDb: -1.0,
+    label: 'Spotify',
+    specText: '-14 LUFS · -1 dBTP',
+  },
+  podcast: {
+    id: 'podcast',
+    targetLufs: -16,
+    ceilingDb: -1.0,
+    label: 'Podcast',
+    specText: '-16 LUFS · -1 dBTP',
+  },
+  audible: {
+    id: 'audible',
+    targetLufs: -18,
+    ceilingDb: -3.0,
+    label: 'Audible',
+    specText: '-18 LUFS · -3 dBTP',
+  },
+  off: {
+    id: 'off',
+    targetLufs: null,
+    ceilingDb: -0.3,
+    label: 'Off',
+    specText: 'No norm · -0.3 dB',
+  },
+};
+
+export const LOUDNESS_PROFILE_ORDER: LoudnessProfile[] = [
+  'youtube',
+  'spotify',
+  'podcast',
+  'audible',
+  'off',
+];
 
 export const EQ_FREQUENCIES = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
@@ -14,6 +60,7 @@ export const EQ_PRESETS: Record<Exclude<EqPresetId, 'custom'>, number[]> = {
 };
 
 export const EXTRA_DEFAULTS = {
+  loudnessProfile: 'youtube' as LoudnessProfile,
   silenceRemove: false,
   silenceSensitivity: 50,
   trimStart: 0,
@@ -21,6 +68,8 @@ export const EXTRA_DEFAULTS = {
   deReverb: 0,
   humRemoval50: false,
   plosiveReduce: 0,
+  mouthClickRepair: false,
+  removeFillerWords: false,
   bgMusicVolume: 20,
   bgDucking: true,
   bgDuckAmount: 62,
