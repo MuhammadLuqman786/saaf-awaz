@@ -19,6 +19,16 @@ export const GuideSection = memo(function GuideSection({ t }: GuideSectionProps)
         <p className="text-sm text-[#98A2B3] mt-1">{t.guideSubtitle}</p>
       </div>
 
+      {/* Super-Simple 3-Step Highlight */}
+      <div className="rounded-xl bg-gradient-to-r from-[#261E11]/90 via-[#151D26]/90 to-[#0F2118]/90 border border-[#F5A524]/35 p-4 flex flex-col gap-1.5">
+        <div className="text-xs font-semibold uppercase tracking-wider text-[#FCD34D]">
+          {t.quickGuideBannerTitle}
+        </div>
+        <div className="text-sm sm:text-base font-display font-bold text-[#F2F4F7] leading-snug">
+          {t.quickGuideBannerLine}
+        </div>
+      </div>
+
       {/* 4 Quick Steps */}
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#F5A524]">

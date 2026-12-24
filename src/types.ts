@@ -72,6 +72,80 @@ export interface AudioSettings {
   // Speed & Pitch
   speed: number; // 0.8 to 1.5
   pitchSemitones: number; // -6 to +6
+
+  // Magic Clean Engine mode
+  cleanEngineMode: CleanEngineMode;
+}
+
+export type CleanEngineMode = 'auto' | 'neural' | 'studio';
+
+export type MagicEngineKind = 'neural+studio' | 'neural' | 'studio';
+
+export type DiagnosisLevel = 'red' | 'yellow' | 'green';
+
+export type DiagnosisIssueKey =
+  | 'heavyNoise'
+  | 'moderateNoise'
+  | 'humDetected'
+  | 'lowRumble'
+  | 'tooQuiet'
+  | 'clipping'
+  | 'harshness'
+  | 'cleanGood';
+
+export interface VoiceDiagnosis {
+  score: number; // 0 to 100
+  level: DiagnosisLevel;
+  noiseFloorDb: number;
+  speechDb: number;
+  snrDb: number;
+  lufs: number;
+  peakDb: number;
+  clippingPct: number;
+  humDetected: boolean;
+  humFreqHz: 50 | 60 | null;
+  rumbleDb: number; // relative low-freq rumble ratio converted to score/dB metric
+  harshnessRatio: number; // 4-10 kHz energy ratio
+  recommendedPreset: Exclude<PresetId, 'custom'>;
+  issues: DiagnosisIssueKey[];
+  summaryKey: 'veryNoisy' | 'needsPolish' | 'soundsGood';
+  analyzedAt: number;
+}
+
+export interface MagicReport {
+  beforeScore: number;
+  afterScore: number;
+  beforeLevel: DiagnosisLevel;
+  afterLevel: DiagnosisLevel;
+  beforeFloorDb: number; // paired pause-frame floor of original (dBFS)
+  afterFloorDb: number; // paired pause-frame raw RMS in cleaned (dBFS)
+  beforeRelFloorDb?: number;
+  afterRelFloorDb?: number;
+  afterFloorMatchedDb?: number;
+  rawReductionDb?: number;
+  wholeFileBeforeFloorDb?: number;
+  wholeFileAfterFloorDb?: number;
+  pauseFrameCount?: number;
+  usedVadForMeasurement?: boolean;
+  selfCorrectedPass?: boolean;
+  reductionDb: number; // loudness-matched pause-frame SNR improvement in dB
+  cleanerPct: number; // linear noise power reduction from loudness-matched dB, capped at 99%
+  beforeLufs: number;
+  afterLufs: number;
+  beforePeakDb: number;
+  afterPeakDb: number;
+  beforeClippingPct: number;
+  afterClippingPct: number;
+  clippingFixed: boolean;
+  engineKind: MagicEngineKind;
+  engineUsedLabel: string;
+  usedFallback: boolean;
+  fallbackReason?: string;
+  rnnoisePasses?: number;
+  rnnoiseFloorDeltaDb?: number;
+  durationSec: number;
+  presetUsed: Exclude<PresetId, 'custom'>;
+  createdAt: number;
 }
 
 export interface CustomPreset {
@@ -100,9 +174,17 @@ export interface TranscriptCue {
 }
 
 export interface NoiseStats {
-  beforeFloorDb: number;
-  afterFloorDb: number;
-  reductionDb: number;
+  beforeFloorDb: number; // paired pause-frame (lowest 5–10% / low-VAD) floor of original (dBFS)
+  afterFloorDb: number; // raw RMS at those exact same timestamps in cleaned (dBFS)
+  beforeRelFloorDb: number; // beforeFloorDb - beforeLufs (dB vs loudness)
+  afterRelFloorDb: number; // afterFloorDb - afterLufs (dB vs loudness)
+  afterFloorMatchedDb: number; // afterFloorDb shifted to original loudness (dBFS)
+  rawReductionDb: number; // un-matched beforeFloorDb - afterFloorDb (can be negative after boost)
+  reductionDb: number; // loudness-matched improvement: max(0, beforeRelFloorDb - afterRelFloorDb)
+  wholeFileBeforeFloorDb?: number; // secondary 20%-frame whole-file floor (dBFS)
+  wholeFileAfterFloorDb?: number; // secondary 20%-frame whole-file floor (dBFS)
+  pauseFrameCount?: number;
+  usedVadForMeasurement?: boolean;
   beforeLufs: number;
   afterLufs: number;
 }

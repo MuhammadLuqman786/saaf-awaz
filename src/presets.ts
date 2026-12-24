@@ -75,6 +75,7 @@ export const EXTRA_DEFAULTS = {
   bgDuckAmount: 62,
   speed: 1.0,
   pitchSemitones: 0,
+  cleanEngineMode: 'auto' as const,
 } as const;
 
 export const DEFAULT_SETTINGS: AudioSettings = {

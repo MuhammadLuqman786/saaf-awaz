@@ -509,7 +509,82 @@ interface SpectralPassOptions {
   voiceProtection: boolean;
   /** Optional external speech activity mask resampled to match numFrames */
   guideSpeechMask?: Float32Array;
+  /** Optional genuine pause mask derived from the un-crushed original signal (1 = pause) */
+  refQuietFrames?: Uint8Array;
   onProgress?: (pct: number) => void;
+}
+
+/**
+ * Builds a fast speech probability mask and genuine-pause frame indicator from the
+ * un-crushed original signal so running Studio Clean after RNNoise still accurately
+ * identifies residual noise inside real background pauses (never fooled by zeroed gaps).
+ */
+function buildOriginalNoiseGuide(
+  refData: Float32Array,
+  sr: number,
+  hop: number,
+  numFrames: number,
+): { refSpeechMask: Float32Array; refQuietFrames: Uint8Array } {
+  const len = refData.length;
+  const frameRms = new Float32Array(numFrames);
+  const voiceRms = new Float32Array(numFrames);
+
+  // Lightweight 1-pole HP (~280 Hz) + LP (~3400 Hz) band proxy for voice energy
+  const hpAlpha = Math.exp((-2 * Math.PI * 280) / sr);
+  const lpAlpha = 1 - Math.exp((-2 * Math.PI * 3400) / sr);
+  let hp = 0;
+  let lp = 0;
+  let prevX = 0;
+
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * hop;
+    const end = Math.min(len, start + hop);
+    let sq = 0;
+    let vSq = 0;
+    const count = Math.max(1, end - start);
+    for (let i = start; i < end; i++) {
+      const x = refData[i];
+      hp = hpAlpha * (hp + x - prevX);
+      prevX = x;
+      lp += lpAlpha * (hp - lp);
+      sq += x * x;
+      vSq += lp * lp;
+    }
+    frameRms[f] = Math.sqrt(sq / count);
+    voiceRms[f] = Math.sqrt(vSq / count);
+  }
+
+  const allRms = Array.from(frameRms).filter((v) => v > 1e-6);
+  const allVoice = Array.from(voiceRms).filter((v) => v > 1e-6);
+  const q20 = allRms.length > 0 ? percentile(allRms, 0.2) : 0;
+  const q85 = allRms.length > 0 ? Math.max(q20 * 1.5, percentile(allRms, 0.85)) : 1;
+  const vq20 = allVoice.length > 0 ? percentile(allVoice, 0.2) : 0;
+  const vq85 = allVoice.length > 0 ? Math.max(vq20 * 1.5, percentile(allVoice, 0.85)) : 1;
+
+  const refQuietFrames = new Uint8Array(numFrames);
+  const rawSpeech = new Float32Array(numFrames);
+  const quietLimit = Math.max(q20 * 1.45, q85 * 0.16);
+  const voiceQuietLimit = vq20 * 1.55;
+
+  for (let f = 0; f < numFrames; f++) {
+    if (frameRms[f] <= quietLimit && voiceRms[f] <= voiceQuietLimit) {
+      refQuietFrames[f] = 1;
+    }
+    rawSpeech[f] = Math.max(
+      0,
+      Math.min(1, (voiceRms[f] - vq20 * 1.35) / Math.max(1e-6, vq85 * 0.45 - vq20 * 1.35)),
+    );
+  }
+
+  // Smooth mask with fast attack / gentle release
+  const refSpeechMask = new Float32Array(numFrames);
+  let state = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const v = rawSpeech[f];
+    state = v > state ? state * 0.25 + v * 0.75 : state * 0.76 + v * 0.24;
+    refSpeechMask[f] = state;
+  }
+  return { refSpeechMask, refQuietFrames };
 }
 
 /**
@@ -549,6 +624,7 @@ async function runSpectralWienerPass(
     alphaDD,
     voiceProtection,
     guideSpeechMask,
+    refQuietFrames,
     onProgress,
   } = opts;
   const len = data.length;
@@ -634,24 +710,44 @@ async function runSpectralWienerPass(
   }
 
   // Estimate per-bin noise spectrum from non-speech/quiet frames
+  // When RNNoise ran beforehand, some pauses may be near-zero while others keep residual noise;
+  // using genuine original pauses (`refQuietFrames`) prevents the noise PSD from collapsing to zero.
   const noisePsd = new Float32Array(halfBins);
   const nonZeroFrames = frameRmsList.filter((v) => v > 1e-7);
-  const rmsQ18 = percentile(nonZeroFrames.length > 0 ? nonZeroFrames : [0], 0.18);
   const rmsQ75 = percentile(nonZeroFrames.length > 0 ? nonZeroFrames : [0], 0.75);
-  const voiceVals = Array.from(frameVoiceEnergies).filter((v) => v > 1e-7);
-  const voiceQ22 = Math.max(1e-7, percentile(voiceVals.length > 0 ? voiceVals : [0], 0.22));
-  const voiceQ88 = Math.max(voiceQ22 * 1.6, percentile(voiceVals.length > 0 ? voiceVals : [0], 0.88));
+  const activeNoiseFloorFloor = Math.max(1e-7, rmsQ75 * 0.012);
+  const meaningfulFrames = nonZeroFrames.filter((v) => v >= activeNoiseFloorFloor);
+  const rmsStatList = meaningfulFrames.length >= 8 ? meaningfulFrames : nonZeroFrames;
+  const rmsQ18 = percentile(rmsStatList.length > 0 ? rmsStatList : [0], 0.18);
+
+  const voiceValsAll = Array.from(frameVoiceEnergies).filter((v) => v > 1e-7);
+  const voiceQ88 = Math.max(1e-6, percentile(voiceValsAll.length > 0 ? voiceValsAll : [0], 0.88));
+  const voiceFloorFloor = Math.max(1e-7, voiceQ88 * 0.012);
+  const voiceMeaningful = voiceValsAll.filter((v) => v >= voiceFloorFloor);
+  const voiceQ22 = Math.max(1e-7, percentile((voiceMeaningful.length >= 8 ? voiceMeaningful : voiceValsAll).length > 0 ? (voiceMeaningful.length >= 8 ? voiceMeaningful : voiceValsAll) : [0], 0.22));
   const dynRange = rmsQ75 / Math.max(1e-7, rmsQ18);
 
   const quietFrames: number[] = [];
-  const quietThreshold = Math.max(rmsQ18 * 1.75, rmsQ75 * 0.22);
-  const voiceQuietLimit = voiceQ22 * 1.55;
-  for (let f = 0; f < numFrames; f += statStride) {
-    const isLowEnergy = frameEnergies[f] <= quietThreshold;
-    const isNoiseLike = frameVoiceEnergies[f] <= voiceQuietLimit && frameFlatness[f] > 0.52;
-    const isHeavyRumble = frameRumbleRatio[f] > 0.72 && frameVoiceEnergies[f] <= voiceQ22 * 1.85;
-    if (isLowEnergy || isNoiseLike || isHeavyRumble) {
-      quietFrames.push(Math.floor(f / statStride));
+  if (refQuietFrames && refQuietFrames.length > 0) {
+    // Use genuine background pauses from the original un-crushed recording
+    for (let f = 0; f < numFrames; f += statStride) {
+      const rIdx = Math.min(refQuietFrames.length - 1, Math.round((f / Math.max(1, numFrames - 1)) * (refQuietFrames.length - 1)));
+      if (refQuietFrames[rIdx] === 1 && frameEnergies[f] > activeNoiseFloorFloor) {
+        quietFrames.push(Math.floor(f / statStride));
+      }
+    }
+  }
+  // Supplement with energy-based quiet detection when no ref mask was provided or too few non-zero ref pauses remain
+  if (quietFrames.length < 6) {
+    const quietThreshold = Math.max(rmsQ18 * 1.75, rmsQ75 * 0.22);
+    const voiceQuietLimit = voiceQ22 * 1.55;
+    for (let f = 0; f < numFrames; f += statStride) {
+      const isLowEnergy = frameEnergies[f] <= quietThreshold && frameEnergies[f] >= activeNoiseFloorFloor;
+      const isNoiseLike = frameVoiceEnergies[f] <= voiceQuietLimit && frameFlatness[f] > 0.52;
+      const isHeavyRumble = frameRumbleRatio[f] > 0.72 && frameVoiceEnergies[f] <= voiceQ22 * 1.85;
+      if (isLowEnergy || isNoiseLike || isHeavyRumble) {
+        quietFrames.push(Math.floor(f / statStride));
+      }
     }
   }
 
@@ -707,21 +803,21 @@ async function runSpectralWienerPass(
     rawVad[f] = combined;
   }
 
-  // Asymmetric attack/release hangover on VAD (opens quickly on speech, releases smoothly so gaps drop deeply)
+  // Asymmetric attack/release hangover on VAD (opens quickly on speech, releases promptly on short pauses)
   const speechMask = new Float32Array(numFrames);
   let vadState = 0;
   for (let f = 0; f < numFrames; f++) {
     const v = rawVad[f];
     if (v > vadState) {
-      vadState = vadState * 0.2 + v * 0.8;
+      vadState = vadState * 0.18 + v * 0.82;
     } else {
-      vadState = vadState * 0.78 + v * 0.22;
+      vadState = vadState * 0.65 + v * 0.35;
     }
     speechMask[f] = vadState;
   }
-  // Brief lookahead preserves initial consonants ("t", "k", "p", "s") without smearing pauses
+  // Short lookahead preserves initial consonants ("t", "k", "p", "s") without filling 60–120ms pauses
   for (let f = numFrames - 2; f >= 0; f--) {
-    speechMask[f] = Math.max(speechMask[f], speechMask[f + 1] * 0.72);
+    speechMask[f] = Math.max(speechMask[f], speechMask[f + 1] * 0.58);
   }
 
   // Synthesis pass: Ephraim-Malah decision-directed Wiener filter + per-band over-subtraction
@@ -882,13 +978,24 @@ function applySmoothVadExpanderInPlace(
     frameRms[f] = rms;
     if (rms > 1e-6) rmsList.push(rms);
   }
-  const q20 = rmsList.length > 0 ? percentile(rmsList, 0.2) : 0;
-  const q85 = rmsList.length > 0 ? Math.max(q20 * 2.5, percentile(rmsList, 0.85)) : 1;
+  const q85 = rmsList.length > 0 ? Math.max(1e-5, percentile(rmsList, 0.85)) : 1;
+  const meaningfulRms = rmsList.filter((v) => v >= q85 * 0.015);
+  const q20 = meaningfulRms.length >= 6
+    ? percentile(meaningfulRms, 0.2)
+    : rmsList.length > 0
+    ? percentile(rmsList, 0.2)
+    : 0;
+  // If RNNoise already hard-muted some gaps, rely more strongly on VAD mask so residual noise isn't misread as speech
+  const hasMutedGaps = q20 < q85 * 0.02;
 
   for (let f = 0; f < numFrames; f++) {
     const vad = speechMask[f];
     const rmsScore = Math.max(0, Math.min(1, (frameRms[f] - q20 * 1.35) / Math.max(1e-6, q85 * 0.30 - q20 * 1.35)));
-    const p = rmsScore > 0.72 ? 0.96 : vad * 0.62 + rmsScore * 0.38;
+    const p = hasMutedGaps
+      ? vad * 0.82 + rmsScore * 0.18
+      : rmsScore > 0.72
+      ? 0.96
+      : vad * 0.62 + rmsScore * 0.38;
 
     if (p >= 0.46) {
       frameGate[f] = 1.0;
@@ -900,8 +1007,8 @@ function applySmoothVadExpanderInPlace(
     }
   }
 
-  // ~10ms lookahead protects soft word onsets
-  const lookAheadFrames = Math.max(1, Math.round((sr * 0.01) / hop));
+  // ~12ms lookahead protects soft word onsets without eating short pauses
+  const lookAheadFrames = Math.max(1, Math.round((sr * 0.012) / hop));
   for (let f = numFrames - 1 - lookAheadFrames; f >= 0; f--) {
     let maxAhead = frameGate[f];
     for (let k = 1; k <= lookAheadFrames; k++) {
@@ -911,7 +1018,7 @@ function applySmoothVadExpanderInPlace(
   }
 
   const atkCoeff = Math.exp(-1 / (sr * 0.006));
-  const relCoeff = Math.exp(-1 / (sr * 0.075));
+  const relCoeff = Math.exp(-1 / (sr * 0.028));
   let gState = frameGate[0] ?? 1;
   for (let i = 0; i < len; i++) {
     const fIdx = Math.min(numFrames - 1, Math.floor(i / hop));
@@ -924,9 +1031,159 @@ function applySmoothVadExpanderInPlace(
 }
 
 /**
+ * Confident non-speech pause-frame downward gate/expander driven by the ORIGINAL signal's
+ * low-energy percentile AND (when available) RNNoise per-frame neural VAD probabilities.
+ * Protects speech onsets with 14ms lookahead, 6ms attack, and 26ms release ramps so words
+ * are never chopped while background pauses drop cleanly by `attenuationDb` (-18 to -30 dB).
+ */
+export function applyConfidentPauseGateInPlace(
+  buffer: AudioBuffer,
+  original: AudioBuffer,
+  options?: {
+    attenuationDb?: number; // negative dB floor e.g. -24
+    rnnoiseVad?: Float32Array;
+    pauseFraction?: number; // default 0.14 (confident quietest/lowest-VAD regions)
+  },
+): { gatedFramePct: number } {
+  const sr = buffer.sampleRate;
+  const len = Math.min(buffer.length, original.length);
+  const frameMs = 0.02; // 20ms gate analysis frames catch short 60–120ms breaths/pauses cleanly
+  const hop = Math.max(1, Math.floor(sr * frameMs));
+  const numFrames = Math.ceil(len / hop);
+  if (numFrames < 4) return { gatedFramePct: 0 };
+
+  const origCh = original.getChannelData(0);
+  const frameRms = new Float32Array(numFrames);
+  const frameVad = new Float32Array(numFrames);
+  const vadArr = options?.rnnoiseVad;
+  const hasVad = !!vadArr && vadArr.length >= 4;
+
+  const rmsList: number[] = [];
+  let lowVadCount = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const s = f * hop;
+    const e = Math.min(len, s + hop);
+    let sq = 0;
+    for (let i = s; i < e; i++) {
+      const x = origCh[i];
+      sq += x * x;
+    }
+    const rms = e > s ? Math.sqrt(sq / (e - s)) : 0;
+    frameRms[f] = rms;
+    if (rms > 1e-6) rmsList.push(rms);
+
+    if (hasVad && vadArr) {
+      const vIdx = Math.min(vadArr.length - 1, Math.round((f / Math.max(1, numFrames - 1)) * (vadArr.length - 1)));
+      const v = vadArr[vIdx];
+      frameVad[f] = v;
+      if (v < 0.35) lowVadCount += 1;
+    } else {
+      frameVad[f] = 1;
+    }
+  }
+  if (rmsList.length < 4) return { gatedFramePct: 0 };
+
+  rmsList.sort((a, b) => a - b);
+  const q10 = rmsList[Math.min(rmsList.length - 1, Math.floor(rmsList.length * 0.1))];
+  const q22 = rmsList[Math.min(rmsList.length - 1, Math.floor(rmsList.length * 0.22))];
+  const q75 = rmsList[Math.min(rmsList.length - 1, Math.floor(rmsList.length * 0.75))];
+  const pFrac = Math.max(0.08, Math.min(0.28, options?.pauseFraction ?? 0.18));
+  const qPause = rmsList[Math.min(rmsList.length - 1, Math.floor(rmsList.length * pFrac))];
+  // Avoid opening threshold on ultra-high-energy speech frames
+  const energyPauseLimit = Math.min(q75 * 0.55, Math.max(qPause, q10 * 1.15));
+  const useVad = hasVad && lowVadCount >= Math.max(3, Math.floor(numFrames * 0.06));
+  const attenuationDb = Math.max(-36, Math.min(-10, options?.attenuationDb ?? -24));
+  const floorGain = dbToGain(attenuationDb);
+
+  const frameGate = new Float32Array(numFrames);
+  let gatedCount = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const rms = frameRms[f];
+    const v = frameVad[f];
+    let isPause = false;
+    let openScore = 1;
+
+    if (useVad) {
+      // Confident pause if neural VAD is very low OR (energy is in lowest band AND VAD isn't confident speech)
+      if ((v < 0.22 && rms <= q75 * 0.72) || (rms <= energyPauseLimit && v < 0.55)) {
+        isPause = true;
+        openScore = 0;
+      } else if (v < 0.45 && rms <= q22 * 1.35) {
+        const t = Math.max(0, Math.min(1, (v - 0.22) / 0.23));
+        openScore = Math.pow(t, 1.5);
+      }
+    } else {
+      if (rms <= energyPauseLimit) {
+        isPause = true;
+        openScore = 0;
+      } else if (rms < q22 * 1.4) {
+        const t = (rms - energyPauseLimit) / Math.max(1e-6, q22 * 1.4 - energyPauseLimit);
+        openScore = Math.pow(Math.max(0, Math.min(1, t)), 1.6);
+      }
+    }
+
+    if (isPause) gatedCount += 1;
+    frameGate[f] = floorGain + (1 - floorGain) * openScore;
+  }
+
+  // Protect speech onsets with 14ms lookahead (1 frame @ 20ms) and gentle 1-frame hangover
+  const rawGate = new Float32Array(frameGate);
+  for (let f = 0; f < numFrames; f++) {
+    const next = f + 1 < numFrames ? rawGate[f + 1] : 0;
+    frameGate[f] = Math.max(rawGate[f], next * 0.92);
+  }
+
+  const atkCoeff = Math.exp(-1 / (sr * 0.006));
+  const relCoeff = Math.exp(-1 / (sr * 0.026));
+  let gState = frameGate[0] ?? 1;
+  const chCount = buffer.numberOfChannels;
+  const chData: Float32Array[] = [];
+  for (let ch = 0; ch < chCount; ch++) chData.push(buffer.getChannelData(ch));
+
+  for (let i = 0; i < len; i++) {
+    const fIdx = Math.min(numFrames - 1, Math.floor(i / hop));
+    const target = frameGate[fIdx];
+    gState = target > gState
+      ? atkCoeff * gState + (1 - atkCoeff) * target
+      : relCoeff * gState + (1 - relCoeff) * target;
+    for (let ch = 0; ch < chCount; ch++) {
+      chData[ch][i] *= gState;
+    }
+  }
+
+  return { gatedFramePct: (gatedCount / numFrames) * 100 };
+}
+
+export function masterVoiceBufferInPlace(
+  buffer: AudioBuffer,
+  options: {
+    beforeLufs: number;
+    targetLufs?: number | null;
+    ceilingDb?: number;
+    gentleComp?: boolean;
+  },
+): void {
+  const sr = buffer.sampleRate;
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    channels.push(buffer.getChannelData(ch));
+  }
+  if (options.gentleComp !== false) {
+    applyVoiceCompressorInPlace(channels, sr, -20, 2.8, 6, 6, 120);
+  }
+  const desiredLufs = options.targetLufs !== null && options.targetLufs !== undefined
+    ? options.targetLufs
+    : Math.max(-15.5, Math.min(-14.0, options.beforeLufs));
+  const ceilingDb = options.ceilingDb ?? -1.0;
+  normalizeToLoudnessSpec(buffer, desiredLufs, ceilingDb);
+}
+
+/**
  * Full Studio Clean multi-stage voice isolation pipeline (3-pass per-band STFT Wiener
  * + adaptive hum notch + mouth click repair + smooth VAD-gated expansion + de-reverb
  * + gentle voice compression + broadcast loudness restoration with 4x true-peak limiter).
+ * When `polishStrength === 'gentle'` (after RNNoise neural denoising), runs a lighter
+ * single-pass polish to avoid double-processing artifacts while protecting voice naturalness.
  * 100% browser-local pure JS DSP — zero runtime CDN/WASM dependencies.
  */
 export async function runStudioCleanPipeline(
@@ -938,6 +1195,11 @@ export async function runStudioCleanPipeline(
     mouthClickRepair: boolean;
     targetLufs?: number | null;
     ceilingDb?: number;
+    polishStrength?: 'full' | 'gentle';
+    heavyNoise?: boolean;
+    rnnoiseVad?: Float32Array;
+    measureAgainst?: AudioBuffer;
+    abortSignal?: AbortSignal;
     onProgress?: (pct: number, stage: string) => void;
   },
 ): Promise<{ cleaned: AudioBuffer; stats: NoiseStats }> {
@@ -945,22 +1207,41 @@ export async function runStudioCleanPipeline(
   const chCount = source.numberOfChannels;
   const len = source.length;
   const out = ctx.createBuffer(chCount, len, sr);
+  const isGentle = options.polishStrength === 'gentle';
+  const isHeavy = options.heavyNoise === true;
+  const refOriginal = options.measureAgainst ?? source;
+  const hasSeparateRef = refOriginal !== source;
+
+  const checkAbort = () => {
+    if (options.abortSignal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+  };
 
   const stage = (pct: number, label: string) => options.onProgress?.(pct, label);
-  stage(3, 'Measuring noise profile & removing rumble...');
+  stage(3, isGentle ? 'Polishing tone & removing rumble...' : 'Measuring noise profile & removing rumble...');
+  checkAbort();
 
-  // Detect dominant mains hum (50 Hz or 60 Hz) once from channel 0
-  const ch0Copy = new Float32Array(source.getChannelData(0));
+  // Detect dominant mains hum (50 Hz or 60 Hz) once from channel 0 of original
+  const refCh0 = refOriginal.getChannelData(0);
+  const ch0Copy = new Float32Array(refCh0);
   const hum50 = measureToneRatio(ch0Copy, sr, 50);
   const hum60 = measureToneRatio(ch0Copy, sr, 60);
   const notch50 = options.humRemoval || hum50 > 0.08;
   const notch60 = options.humRemoval || hum60 > 0.08;
 
+  // Build original-reference pause & speech guides when RNNoise ran ahead of Studio Clean
+  const numFrames256 = Math.max(1, Math.ceil(Math.max(0, len - 1024) / 256) + 1);
+  const refGuide = hasSeparateRef
+    ? buildOriginalNoiseGuide(refCh0, sr, 256, numFrames256)
+    : null;
+
   for (let ch = 0; ch < chCount; ch++) {
+    checkAbort();
     const work = new Float32Array(source.getChannelData(ch));
 
-    // Stage 1: DC offset + 90Hz high-pass (cuts heavy traffic/street rumble & wind)
-    applyDcAndHighPassInPlace(work, sr, 90);
+    // Stage 1: DC offset + high-pass (cuts heavy traffic/street rumble & wind)
+    applyDcAndHighPassInPlace(work, sr, isGentle ? 75 : isHeavy ? 95 : 90);
 
     // Stage 2: Adaptive harmonic hum notches (50/100/150 or 60/120/180 Hz)
     if (notch50) {
@@ -976,86 +1257,129 @@ export async function runStudioCleanPipeline(
 
     // Stage 3: Mouth-click / pop transient repair
     if (options.mouthClickRepair) {
-      repairMouthClicksInPlace(work, sr, 0.85);
+      repairMouthClicksInPlace(work, sr, isGentle ? 0.65 : 0.85);
     }
 
     const chBase = (ch / chCount) * 82;
     const chSpan = 82 / chCount;
 
-    // Stage 4: Pass 1/3 — broad per-band street/traffic/fan removal
-    stage(Math.round(6 + chBase), 'Pass 1/3: Broad noise suppression...');
-    const pass1 = await runSpectralWienerPass(work, {
-      sr,
-      fftSize: 1024,
-      hop: 256,
-      overSub: 1.9,
-      speechFloorDb: -16,
-      nonSpeechFloorDb: -34,
-      alphaDD: 0.9,
-      voiceProtection: true,
-      onProgress: (p) => stage(Math.round(6 + chBase + (p / 100) * (chSpan * 0.34)), 'Pass 1/3: Broad noise suppression...'),
-    });
+    if (isGentle) {
+      // Single lighter polish pass (manual option)
+      stage(Math.round(10 + chBase), 'Applying gentle Studio polish...');
+      const polish = await runSpectralWienerPass(work, {
+        sr,
+        fftSize: 1024,
+        hop: 256,
+        overSub: 0.95,
+        speechFloorDb: -12,
+        nonSpeechFloorDb: -24,
+        alphaDD: 0.94,
+        voiceProtection: true,
+        guideSpeechMask: refGuide?.refSpeechMask,
+        refQuietFrames: refGuide?.refQuietFrames,
+        onProgress: (p) => stage(Math.round(10 + chBase + (p / 100) * (chSpan * 0.88)), 'Applying gentle Studio polish...'),
+      });
+      checkAbort();
+      applySmoothVadExpanderInPlace(polish.output, sr, polish.speechMask, 256, -24);
+      out.getChannelData(ch).set(polish.output);
+    } else {
+      // Full 3-pass Studio Clean DSP isolation (diagnosis-tuned for heavy noise vs normal)
+      stage(Math.round(6 + chBase), 'Pass 1/3: Broad noise suppression...');
+      const pass1 = await runSpectralWienerPass(work, {
+        sr,
+        fftSize: 1024,
+        hop: 256,
+        overSub: isHeavy ? 2.15 : 1.9,
+        speechFloorDb: -16,
+        nonSpeechFloorDb: isHeavy ? -38 : -34,
+        alphaDD: 0.9,
+        voiceProtection: true,
+        guideSpeechMask: refGuide?.refSpeechMask,
+        refQuietFrames: refGuide?.refQuietFrames,
+        onProgress: (p) => stage(Math.round(6 + chBase + (p / 100) * (chSpan * 0.34)), 'Pass 1/3: Broad noise suppression...'),
+      });
+      checkAbort();
 
-    // Stage 5: Pass 2/3 — stronger residual tracking guided by Pass 1 VAD
-    stage(Math.round(6 + chBase + chSpan * 0.35), 'Pass 2/3: Traffic & hiss isolation...');
-    const pass2 = await runSpectralWienerPass(pass1.output, {
-      sr,
-      fftSize: 1024,
-      hop: 256,
-      overSub: 1.7,
-      speechFloorDb: -20,
-      nonSpeechFloorDb: -48,
-      alphaDD: 0.94,
-      voiceProtection: true,
-      guideSpeechMask: pass1.speechMask,
-      onProgress: (p) => stage(Math.round(6 + chBase + chSpan * 0.35 + (p / 100) * (chSpan * 0.32)), 'Pass 2/3: Traffic & hiss isolation...'),
-    });
+      stage(Math.round(6 + chBase + chSpan * 0.35), 'Pass 2/3: Traffic & hiss isolation...');
+      const pass2 = await runSpectralWienerPass(pass1.output, {
+        sr,
+        fftSize: 1024,
+        hop: 256,
+        overSub: isHeavy ? 1.95 : 1.7,
+        speechFloorDb: isHeavy ? -19 : -20,
+        nonSpeechFloorDb: isHeavy ? -52 : -48,
+        alphaDD: 0.94,
+        voiceProtection: true,
+        guideSpeechMask: refGuide?.refSpeechMask ?? pass1.speechMask,
+        refQuietFrames: refGuide?.refQuietFrames,
+        onProgress: (p) => stage(Math.round(6 + chBase + chSpan * 0.35 + (p / 100) * (chSpan * 0.32)), 'Pass 2/3: Traffic & hiss isolation...'),
+      });
+      checkAbort();
 
-    // Stage 6: Pass 3/3 — higher-resolution inter-harmonic cleanup (2048 FFT)
-    stage(Math.round(6 + chBase + chSpan * 0.68), 'Pass 3/3: Deep harmonic polish...');
-    const pass3 = await runSpectralWienerPass(pass2.output, {
-      sr,
-      fftSize: 2048,
-      hop: 512,
-      overSub: 1.5,
-      speechFloorDb: -24,
-      nonSpeechFloorDb: -56,
-      alphaDD: 0.95,
-      voiceProtection: true,
-      guideSpeechMask: pass1.speechMask,
-      onProgress: (p) => stage(Math.round(6 + chBase + chSpan * 0.68 + (p / 100) * (chSpan * 0.3)), 'Pass 3/3: Deep harmonic polish...'),
-    });
+      stage(Math.round(6 + chBase + chSpan * 0.68), 'Pass 3/3: Deep harmonic polish...');
+      const pass3 = await runSpectralWienerPass(pass2.output, {
+        sr,
+        fftSize: 2048,
+        hop: 512,
+        overSub: isHeavy ? 1.7 : 1.5,
+        speechFloorDb: isHeavy ? -22 : -24,
+        nonSpeechFloorDb: isHeavy ? -58 : -56,
+        alphaDD: 0.95,
+        voiceProtection: true,
+        guideSpeechMask: refGuide?.refSpeechMask ?? pass1.speechMask,
+        refQuietFrames: refGuide?.refQuietFrames,
+        onProgress: (p) => stage(Math.round(6 + chBase + chSpan * 0.68 + (p / 100) * (chSpan * 0.3)), 'Pass 3/3: Deep harmonic polish...'),
+      });
+      checkAbort();
 
-    // Stage 7: Build consensus speech mask from Pass 1 (broad) and Pass 3 (high-SNR post-isolation)
-    const consensusLen = pass1.speechMask.length;
-    const consensusMask = new Float32Array(consensusLen);
-    const p3Len = pass3.speechMask.length;
-    for (let f = 0; f < consensusLen; f++) {
-      const m1 = pass1.speechMask[f];
-      const idx3 = Math.min(p3Len - 1, Math.round((f / Math.max(1, consensusLen - 1)) * (p3Len - 1)));
-      const m3 = pass3.speechMask[idx3];
-      // Soft geometric mean keeps true speech high while closing surging street-noise false positives
-      consensusMask[f] = Math.min(1, Math.sqrt(Math.max(0, m1) * Math.max(0, m3)));
+      // Build consensus speech mask from Pass 1, Pass 3, and (when available) original-reference VAD
+      const consensusLen = pass1.speechMask.length;
+      const consensusMask = new Float32Array(consensusLen);
+      const p3Len = pass3.speechMask.length;
+      const refMask = refGuide?.refSpeechMask;
+      for (let f = 0; f < consensusLen; f++) {
+        const m1 = pass1.speechMask[f];
+        const idx3 = Math.min(p3Len - 1, Math.round((f / Math.max(1, consensusLen - 1)) * (p3Len - 1)));
+        const m3 = pass3.speechMask[idx3];
+        let cm = Math.min(1, Math.sqrt(Math.max(0, m1) * Math.max(0, m3)));
+        if (refMask) {
+          const rIdx = Math.min(refMask.length - 1, f);
+          // Require genuine original speech presence during pauses so RNNoise leaks drop cleanly
+          cm = Math.min(1, cm * 0.6 + Math.sqrt(Math.max(0, cm) * Math.max(0, refMask[rIdx])) * 0.4);
+        }
+        consensusMask[f] = cm;
+      }
+
+      // Smooth VAD-gated downward expansion between words (near-silent pauses even after loudness boost!)
+      applySmoothVadExpanderInPlace(pass3.output, sr, consensusMask, 256, isHeavy ? -46 : -44);
+
+      out.getChannelData(ch).set(pass3.output);
     }
-
-    // Smooth VAD-gated downward expansion between words (near-silent pauses even after loudness boost!)
-    applySmoothVadExpanderInPlace(pass3.output, sr, consensusMask, 256, -44);
-
-    out.getChannelData(ch).set(pass3.output);
   }
 
-  // Stage 8: Spectral late-reverb suppression (minimum 24% room tightening in Studio Clean, or user slider if higher)
-  const effectiveDeReverb = Math.max(24, options.deReverbStrength);
+  checkAbort();
+  const effectiveDeReverb = isGentle
+    ? Math.max(14, Math.round(options.deReverbStrength * 0.7))
+    : Math.max(24, options.deReverbStrength);
   stage(90, 'Tightening room echo & restoring loudness...');
   const finalBuffer = await applySpectralDeReverb(ctx, out, effectiveDeReverb);
 
-  // Stage 9: Gentle broadcast voice compression + loudness restoration so After is never quieter than Before
-  const beforeLufs = computeApproximateLUFS(source);
-  const channels: Float32Array[] = [];
+  const beforeLufs = computeApproximateLUFS(refOriginal);
+  // Apply gentle voice compression FIRST, then attenuate confident non-speech pauses
+  // so compression never drags background noise in pauses back up!
+  const compChannels: Float32Array[] = [];
   for (let ch = 0; ch < finalBuffer.numberOfChannels; ch++) {
-    channels.push(finalBuffer.getChannelData(ch));
+    compChannels.push(finalBuffer.getChannelData(ch));
   }
-  applyVoiceCompressorInPlace(channels, sr, -20, 3.0, 6, 6, 120);
+  applyVoiceCompressorInPlace(compChannels, finalBuffer.sampleRate, -20, 2.6, 6, 6, 120);
+
+  if (!isGentle) {
+    applyConfidentPauseGateInPlace(finalBuffer, refOriginal, {
+      attenuationDb: isHeavy ? -20 : -16,
+      rnnoiseVad: options.rnnoiseVad,
+      pauseFraction: isHeavy ? 0.16 : 0.12,
+    });
+  }
 
   const desiredLufs = options.targetLufs !== null && options.targetLufs !== undefined
     ? options.targetLufs
@@ -1063,38 +1387,58 @@ export async function runStudioCleanPipeline(
   const ceilingDb = options.ceilingDb ?? -1.0;
   normalizeToLoudnessSpec(finalBuffer, desiredLufs, ceilingDb);
 
-  // Stage 10: Measure real before/after noise floor from exact same non-speech frames + integrated LUFS
-  const stats = measureNoiseStats(source, finalBuffer);
-  stage(100, 'Studio Clean ready');
+  const stats = measureNoiseStats(refOriginal, finalBuffer, options.rnnoiseVad);
+  stage(100, isGentle ? 'Smart clean ready' : 'Studio Clean ready');
 
   return { cleaned: finalBuffer, stats };
 }
 
 /**
- * Measures real non-speech noise floor (dBFS), reduction in dB, and integrated LUFS before/after.
- * Finds the quietest 20% of 40ms frames in the ORIGINAL buffer and compares RMS of those exact
- * same timestamps in both original and cleaned buffers — never hardcoded!
+ * Measures real LOUDNESS-MATCHED noise reduction using PAIRED PAUSE FRAMES (80ms windows):
+ * - Splits original & cleaned into 80ms aligned frames.
+ * - Selects the lowest-energy 8% (5–10%) frames of ORIGINAL — when RNNoise VAD probabilities
+ *   are available, prefers confident non-speech frames (`vad < 0.35`) so continuous speech
+ *   recordings never accidentally measure speech frames as "noise".
+ * - Computes RMS of EXACTLY those same timestamps in both buffers, loudness-matched:
+ *     beforeRelFloorDb = beforeFloorDb - beforeLufs
+ *     afterRelFloorDb  = afterFloorDb  - afterLufs
+ *     reductionDb      = max(0, beforeRelFloorDb - afterRelFloorDb)
+ * - Also computes the secondary whole-file 20%-frame floor for transparency.
  */
-export function measureNoiseStats(original: AudioBuffer, cleaned: AudioBuffer): NoiseStats {
+export function measureNoiseStats(
+  original: AudioBuffer,
+  cleaned: AudioBuffer,
+  rnnoiseVad?: Float32Array,
+): NoiseStats {
   const sr = original.sampleRate;
-  const winSize = Math.max(1, Math.floor(sr * 0.04));
+  const winSize = Math.max(1, Math.floor(sr * 0.08)); // 80ms paired pause frames
   const origCh = original.getChannelData(0);
   const cleanCh = cleaned.getChannelData(0);
   const maxLen = Math.min(origCh.length, cleanCh.length);
+  const beforeLufs = computeApproximateLUFS(original);
+  const afterLufs = computeApproximateLUFS(cleaned);
 
   if (maxLen < winSize * 2) {
-    const bLufs = computeApproximateLUFS(original);
-    const aLufs = computeApproximateLUFS(cleaned);
+    const rel = -60 - beforeLufs;
     return {
       beforeFloorDb: -60,
       afterFloorDb: -60,
+      beforeRelFloorDb: rel,
+      afterRelFloorDb: -60 - afterLufs,
+      afterFloorMatchedDb: -60,
+      rawReductionDb: 0,
       reductionDb: 0,
-      beforeLufs: bLufs,
-      afterLufs: aLufs,
+      wholeFileBeforeFloorDb: -60,
+      wholeFileAfterFloorDb: -60,
+      pauseFrameCount: 0,
+      usedVadForMeasurement: false,
+      beforeLufs,
+      afterLufs,
     };
   }
 
-  const frames: Array<{ idx: number; origRms: number; cleanRms: number }> = [];
+  const frames: Array<{ idx: number; origRms: number; cleanRms: number; vad: number }> = [];
+  const hasVad = !!rnnoiseVad && rnnoiseVad.length >= 4;
   for (let start = 0; start + winSize <= maxLen; start += winSize) {
     let oSq = 0;
     let cSq = 0;
@@ -1105,7 +1449,19 @@ export function measureNoiseStats(original: AudioBuffer, cleaned: AudioBuffer): 
     const oRms = Math.sqrt(oSq / winSize);
     const cRms = Math.sqrt(cSq / winSize);
     if (oRms > 1e-6) {
-      frames.push({ idx: start, origRms: oRms, cleanRms: cRms });
+      let avgVad = 1;
+      if (hasVad && rnnoiseVad) {
+        const fStart = Math.floor((start / maxLen) * rnnoiseVad.length);
+        const fEnd = Math.min(rnnoiseVad.length, Math.max(fStart + 1, Math.ceil(((start + winSize) / maxLen) * rnnoiseVad.length)));
+        let vSum = 0;
+        let vCnt = 0;
+        for (let vi = fStart; vi < fEnd; vi++) {
+          vSum += rnnoiseVad[vi];
+          vCnt += 1;
+        }
+        avgVad = vCnt > 0 ? vSum / vCnt : 1;
+      }
+      frames.push({ idx: start, origRms: oRms, cleanRms: cRms, vad: avgVad });
     }
   }
 
@@ -1113,34 +1469,75 @@ export function measureNoiseStats(original: AudioBuffer, cleaned: AudioBuffer): 
     return {
       beforeFloorDb: -70,
       afterFloorDb: -70,
+      beforeRelFloorDb: -70 - beforeLufs,
+      afterRelFloorDb: -70 - afterLufs,
+      afterFloorMatchedDb: -70,
+      rawReductionDb: 0,
       reductionDb: 0,
-      beforeLufs: computeApproximateLUFS(original),
-      afterLufs: computeApproximateLUFS(cleaned),
+      wholeFileBeforeFloorDb: -70,
+      wholeFileAfterFloorDb: -70,
+      pauseFrameCount: 0,
+      usedVadForMeasurement: false,
+      beforeLufs,
+      afterLufs,
     };
   }
 
-  // Pick quietest 20% non-speech frames from the original signal
-  frames.sort((a, b) => a.origRms - b.origRms);
-  const sampleCount = Math.max(1, Math.floor(frames.length * 0.2));
+  // Secondary whole-file quietest 20% floor (for reference)
+  const sortedByOrig = [...frames].sort((a, b) => a.origRms - b.origRms);
+  const wholeCount = Math.max(1, Math.floor(sortedByOrig.length * 0.2));
+  let woSq = 0;
+  let wcSq = 0;
+  for (let i = 0; i < wholeCount; i++) {
+    woSq += sortedByOrig[i].origRms * sortedByOrig[i].origRms;
+    wcSq += sortedByOrig[i].cleanRms * sortedByOrig[i].cleanRms;
+  }
+  const wholeFileBeforeFloorDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, Math.sqrt(woSq / wholeCount))));
+  const wholeFileAfterFloorDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, Math.sqrt(wcSq / wholeCount))));
+
+  // Primary headline pause-frame set: lowest 8% (5–10%) of original frames,
+  // preferring confident non-speech frames (`vad < 0.35`) when RNNoise VAD is available
+  const targetPauseCount = Math.max(2, Math.round(frames.length * 0.08));
+  const lowVadPool = hasVad
+    ? sortedByOrig.filter((f) => f.vad < 0.35)
+    : [];
+  const usedVadForMeasurement = lowVadPool.length >= Math.max(2, Math.floor(frames.length * 0.05));
+  const pool = usedVadForMeasurement ? lowVadPool : sortedByOrig;
+  const pauseCount = Math.min(pool.length, Math.max(2, targetPauseCount));
+
   let oSumSq = 0;
   let cSumSq = 0;
-  for (let i = 0; i < sampleCount; i++) {
-    oSumSq += frames[i].origRms * frames[i].origRms;
-    cSumSq += frames[i].cleanRms * frames[i].cleanRms;
+  for (let i = 0; i < pauseCount; i++) {
+    oSumSq += pool[i].origRms * pool[i].origRms;
+    cSumSq += pool[i].cleanRms * pool[i].cleanRms;
   }
 
-  const origFloorRms = Math.sqrt(oSumSq / sampleCount);
-  const cleanFloorRms = Math.sqrt(cSumSq / sampleCount);
+  const origFloorRms = Math.sqrt(oSumSq / pauseCount);
+  const cleanFloorRms = Math.sqrt(cSumSq / pauseCount);
   const beforeFloorDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, origFloorRms)));
   const afterFloorDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, cleanFloorRms)));
-  const reductionDb = Math.max(0, beforeFloorDb - afterFloorDb);
+
+  const loudnessShiftDb = (beforeLufs > -55 && afterLufs > -55) ? (afterLufs - beforeLufs) : 0;
+  const beforeRelFloorDb = beforeFloorDb - beforeLufs;
+  const afterRelFloorDb = afterFloorDb - afterLufs;
+  const afterFloorMatchedDb = Math.max(-90, Math.min(0, afterFloorDb - loudnessShiftDb));
+  const rawReductionDb = beforeFloorDb - afterFloorDb;
+  const reductionDb = Math.max(0, beforeRelFloorDb - afterRelFloorDb);
 
   return {
     beforeFloorDb,
     afterFloorDb,
+    beforeRelFloorDb,
+    afterRelFloorDb,
+    afterFloorMatchedDb,
+    rawReductionDb,
     reductionDb,
-    beforeLufs: computeApproximateLUFS(original),
-    afterLufs: computeApproximateLUFS(cleaned),
+    wholeFileBeforeFloorDb,
+    wholeFileAfterFloorDb,
+    pauseFrameCount: pauseCount,
+    usedVadForMeasurement,
+    beforeLufs,
+    afterLufs,
   };
 }
 

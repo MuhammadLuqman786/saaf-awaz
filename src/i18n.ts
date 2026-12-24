@@ -300,6 +300,122 @@ export interface Translations {
   guideTips: Array<{ title: string; desc: string }>;
   faqTitle: string;
   faqs: Array<{ q: string; a: string }>;
+
+  // 11. Magic Clean Easy Flow
+  magicCleanBtn: string;
+  magicCleanSubtitle: string;
+  magicCleanWorking: string;
+  magicCleanCancel: string;
+  magicCleanLoadingNeural: string;
+  magicCleanStages: {
+    loading_neural: string;
+    neural_clean: string;
+    studio_polish: string;
+    fallback_studio: string;
+    studio_clean: string;
+    mastering: string;
+    done: string;
+  };
+  magicCleanError: string;
+  step1Label: string;
+  step1Hint: string;
+  step2Label: string;
+  step2Hint: string;
+  step3Label: string;
+  step3Hint: string;
+  recordBtn: string;
+  recordShortBtn: string;
+  uploadShortBtn: string;
+  sampleShortBtn: string;
+  loudnessMatchLabel: string;
+  loudnessMatchDesc: string;
+  downloadCleanVoiceBtn: string;
+  advancedSettingsTitle: string;
+  advancedSettingsDesc: string;
+  advancedShowLabel: string;
+  advancedHideLabel: string;
+
+  // Engine mode selector
+  engineModeTitle: string;
+  engineModeDesc: string;
+  engineModeAuto: string;
+  engineModeNeural: string;
+  engineModeStudio: string;
+  engineNeuralPlusStudio: string;
+  engineNeuralOnly: string;
+  engineStudioOnly: string;
+
+  // Diagnosis & Traffic Light
+  diagTitle: string;
+  diagAutoPickPrefix: string;
+  diagSnrLabel: string;
+  diagLoudnessLabel: string;
+  diagPeakLabel: string;
+  diagSummaries: {
+    veryNoisy: string;
+    needsPolish: string;
+    soundsGood: string;
+  };
+  diagIssues: {
+    heavyNoise: string;
+    moderateNoise: string;
+    humDetected: string;
+    lowRumble: string;
+    tooQuiet: string;
+    clipping: string;
+    harshness: string;
+    cleanGood: string;
+  };
+
+  // Report Card
+  reportTitle: string;
+  reportCleanerWord: string;
+  reportScoreLabel: string;
+  reportNoiseFloorLabel: string;
+  reportRawFloorLabel: string;
+  reportWholeFileFloorLabel: string;
+  reportPauseMetaLabel: string;
+  reportVadSuffix: string;
+  reportSelfCorrectedNote: string;
+  reportLoudnessLabel: string;
+  reportDurationLabel: string;
+  reportPeakClipLabel: string;
+  reportClipFixedYes: string;
+  reportClipNone: string;
+  reportClipReduced: string;
+  reportFallbackNote: string;
+  reportFormulaNote: string;
+
+  // Mic Check Recorder
+  micModalTitle: string;
+  micModalSubtitle: string;
+  micCloseBtn: string;
+  micStartBtn: string;
+  micPauseBtn: string;
+  micResumeBtn: string;
+  micStopBtn: string;
+  micRerecordBtn: string;
+  micUseRecordingBtn: string;
+  micTryAgainBtn: string;
+  micReadyTitle: string;
+  micRecordingTag: string;
+  micPausedTag: string;
+  micCheckTag: string;
+  micPausedNote: string;
+  micTipIdle: string;
+  micTipQuiet: string;
+  micTipLoud: string;
+  micTipNoise: string;
+  micTipGood: string;
+  micRawCaptureNote: string;
+  micBrowserForcedPrefix: string;
+  micDeniedTitle: string;
+  micDeniedBody: string;
+  micUnsupported: string;
+
+  // Quick 3-step banner in Guide
+  quickGuideBannerTitle: string;
+  quickGuideBannerLine: string;
 }
 
 export const TRANSLATIONS: Record<Language, Translations> = {
@@ -674,6 +790,116 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         a: 'LUFS measures perceived loudness over time. -14 LUFS is the modern streaming target for YouTube, TikTok, and Instagram Reels so your speech sounds loud and clear without distortion. -16 LUFS leaves slightly more breathing room and is widely used for podcasts, audiobooks, and long-form lectures.',
       },
     ],
+
+    magicCleanBtn: 'Magic Clean',
+    magicCleanSubtitle: 'One tap fixes noise, hum, volume & clarity automatically',
+    magicCleanWorking: 'Cleaning your voice...',
+    magicCleanCancel: 'Cancel',
+    magicCleanLoadingNeural: 'Loading smart cleaner…',
+    magicCleanStages: {
+      loading_neural: 'Loading smart cleaner…',
+      neural_clean: 'Removing background noise (RNNoise neural)…',
+      studio_polish: 'Running full 3-pass Studio Clean & loudness…',
+      fallback_studio: 'Smart cleaner unavailable — switching to Studio Clean…',
+      studio_clean: 'Running 3-pass Studio Clean…',
+      mastering: 'Matching broadcast loudness & limiter…',
+      done: 'Your clean voice is ready!',
+    },
+    magicCleanError: 'Could not finish cleaning this recording. Please try again.',
+    step1Label: '1. Add Voice',
+    step1Hint: 'Upload, Record, or Try Sample',
+    step2Label: '2. Magic Clean',
+    step2Hint: 'One tap does it all',
+    step3Label: '3. Download',
+    step3Hint: 'Save MP3 or WAV',
+    recordBtn: 'Record Voice',
+    recordShortBtn: 'Record',
+    uploadShortBtn: 'Upload File',
+    sampleShortBtn: 'Try Sample',
+    loudnessMatchLabel: 'Loudness-matched A/B',
+    loudnessMatchDesc: 'Plays Before & After at the same volume so you hear the real quality difference.',
+    downloadCleanVoiceBtn: 'Download Clean Voice',
+    advancedSettingsTitle: 'Advanced Settings',
+    advancedSettingsDesc: 'Engine mode, Studio Clean 3-pass, presets, EQ, reverb, video export, silence trim, music & more',
+    advancedShowLabel: 'Show controls',
+    advancedHideLabel: 'Hide controls',
+
+    engineModeTitle: 'Noise Removal Engine',
+    engineModeDesc: 'Auto runs RNNoise first (1–2 passes), then full 3-pass Studio Clean guided by original pauses. RNNoise loads locally only when used.',
+    engineModeAuto: 'Auto (Neural + Studio 3-pass)',
+    engineModeNeural: 'Neural only (RNNoise)',
+    engineModeStudio: 'Studio only (3-pass DSP)',
+    engineNeuralPlusStudio: 'Smart Neural Clean (RNNoise) + Studio Clean (3-pass)',
+    engineNeuralOnly: 'Smart Neural Clean (RNNoise)',
+    engineStudioOnly: 'Studio Clean',
+
+    diagTitle: 'Voice Score',
+    diagAutoPickPrefix: 'Magic Clean will apply:',
+    diagSnrLabel: 'SNR',
+    diagLoudnessLabel: 'Loudness',
+    diagPeakLabel: 'Peak',
+    diagSummaries: {
+      veryNoisy: 'Too much noise — Magic Clean recommended',
+      needsPolish: 'Audio is okay — Magic Clean will polish it',
+      soundsGood: 'Clean voice — ready for studio polish',
+    },
+    diagIssues: {
+      heavyNoise: 'Heavy background noise',
+      moderateNoise: 'Light room / fan noise',
+      humDetected: 'Electrical hum detected',
+      lowRumble: 'Low traffic / AC rumble',
+      tooQuiet: 'Voice is quiet',
+      clipping: 'Peak clipping detected',
+      harshness: 'Sharp "s" / harsh hiss',
+      cleanGood: 'Good recording level & clarity',
+    },
+
+    reportTitle: 'Magic Clean Report Card',
+    reportCleanerWord: 'cleaner',
+    reportScoreLabel: 'Voice Score',
+    reportNoiseFloorLabel: 'Pause floor (paired 80 ms, matched)',
+    reportRawFloorLabel: 'Raw pause floor',
+    reportWholeFileFloorLabel: 'Whole-file 20% floor',
+    reportPauseMetaLabel: 'Paired pause frames',
+    reportVadSuffix: 'VAD-guided',
+    reportSelfCorrectedNote: 'An extra recovery pass ran automatically because the first pass left heavy background noise in pauses.',
+    reportLoudnessLabel: 'Loudness (LUFS)',
+    reportDurationLabel: 'Duration',
+    reportPeakClipLabel: 'Peak & Clipping',
+    reportClipFixedYes: 'Clipping fixed: Yes',
+    reportClipNone: 'No clipping',
+    reportClipReduced: 'Peaks tamed',
+    reportFallbackNote: 'RNNoise neural cleaner could not run on this device/browser, so Studio Clean (3-pass DSP) was used instead.',
+    reportFormulaNote: 'Paired 80 ms pause-frame SNR dB = (beforeFloor − beforeLUFS) − (afterFloor − afterLUFS). "% cleaner" = 1 − 10^(−dB / 10), capped at 99%.',
+
+    micModalTitle: 'Record & Mic Check',
+    micModalSubtitle: 'Check your level with live tips before recording — 100% local.',
+    micCloseBtn: 'Close',
+    micStartBtn: 'Start Recording',
+    micPauseBtn: 'Pause',
+    micResumeBtn: 'Resume',
+    micStopBtn: 'Stop & Preview',
+    micRerecordBtn: 'Re-record',
+    micUseRecordingBtn: 'Use this recording',
+    micTryAgainBtn: 'Try Again',
+    micReadyTitle: 'Recording ready',
+    micRecordingTag: 'REC',
+    micPausedTag: 'PAUSED',
+    micCheckTag: 'MIC CHECK',
+    micPausedNote: 'Paused — tap Resume to continue recording.',
+    micTipIdle: 'Speak normally for a second to test your mic level.',
+    micTipQuiet: 'Too quiet — move closer to the mic.',
+    micTipLoud: 'Too loud — move back a little.',
+    micTipNoise: 'Too much background noise — turn off fan or AC if possible.',
+    micTipGood: 'Perfect level — speak now!',
+    micRawCaptureNote: 'Raw mic capture active (echo cancellation, noise suppression & auto gain requested off).',
+    micBrowserForcedPrefix: 'Note: your browser forced on:',
+    micDeniedTitle: 'Microphone permission needed',
+    micDeniedBody: 'Please allow microphone access in your browser address bar settings (lock icon → Microphone → Allow), then tap Try Again. You can also upload a voice file instead.',
+    micUnsupported: 'Audio recording is not supported in this browser. Please upload a file instead.',
+
+    quickGuideBannerTitle: 'Simple 3-Step Guide',
+    quickGuideBannerLine: '1. Add or record your voice  ·  2. Tap Magic Clean  ·  3. Save with the green button',
   },
   roman: {
     brand: 'Saaf Awaz',
@@ -1046,5 +1272,115 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         a: 'LUFS awaz ki loudness mapta hai. -14 LUFS YouTube, TikTok aur Reels ke liye behtareen hai, jabke -16 LUFS podcasts aur lambi narration ke liye zyada mutawazin hota hai.',
       },
     ],
+
+    magicCleanBtn: 'Magic Clean',
+    magicCleanSubtitle: 'Ek tap mein awaz saaf',
+    magicCleanWorking: 'Awaz saaf ho rahi hai...',
+    magicCleanCancel: 'Cancel',
+    magicCleanLoadingNeural: 'Smart cleaner load ho raha hai…',
+    magicCleanStages: {
+      loading_neural: 'Smart cleaner load ho raha hai…',
+      neural_clean: 'Shor hataya ja raha hai (RNNoise neural)…',
+      studio_polish: 'Full 3-pass Studio Clean aur loudness chal raha hai…',
+      fallback_studio: 'Smart cleaner available nahi — Studio Clean chal raha hai…',
+      studio_clean: '3-pass Studio Clean chal raha hai…',
+      mastering: 'Loudness aur limiter set ho raha hai…',
+      done: 'Aap ki saaf awaz taiyar hai!',
+    },
+    magicCleanError: 'Is file par Magic Clean mukammal nahi ho saka. Dobara koshish karein.',
+    step1Label: '1. Awaz Daalo',
+    step1Hint: 'Upload, Record ya Sample',
+    step2Label: '2. Magic Clean',
+    step2Hint: 'Ek tap mein sab set',
+    step3Label: '3. Download',
+    step3Hint: 'MP3 ya WAV save karein',
+    recordBtn: 'Awaz Record Karein',
+    recordShortBtn: 'Record karo',
+    uploadShortBtn: 'File Upload',
+    sampleShortBtn: 'Sample Sunein',
+    loudnessMatchLabel: 'Loudness-matched A/B',
+    loudnessMatchDesc: 'Asli aur Saaf awaz aik hi volume par sunai deti hai taake asli farq pata chale.',
+    downloadCleanVoiceBtn: 'Download Clean Voice',
+    advancedSettingsTitle: 'Advanced Settings (Mazeed Controls)',
+    advancedSettingsDesc: 'Engine mode, Studio Clean, presets, EQ, reverb, video export, silence trim, music waghera',
+    advancedShowLabel: 'Kholein',
+    advancedHideLabel: 'Band karein',
+
+    engineModeTitle: 'Shor Hatane Ka Engine',
+    engineModeDesc: 'Auto mode pehle RNNoise neural (1–2 pass) chalata hai, phir full 3-pass Studio Clean. RNNoise sirf zaroorat par load hota hai.',
+    engineModeAuto: 'Auto (Neural + Studio 3-pass)',
+    engineModeNeural: 'Neural only (RNNoise)',
+    engineModeStudio: 'Studio only (3-pass DSP)',
+    engineNeuralPlusStudio: 'Smart Neural Clean (RNNoise) + Studio Clean (3-pass)',
+    engineNeuralOnly: 'Smart Neural Clean (RNNoise)',
+    engineStudioOnly: 'Studio Clean',
+
+    diagTitle: 'Voice Score',
+    diagAutoPickPrefix: 'Magic Clean yeh lagayega:',
+    diagSnrLabel: 'SNR',
+    diagLoudnessLabel: 'Loudness',
+    diagPeakLabel: 'Peak',
+    diagSummaries: {
+      veryNoisy: 'Bahut shor hai — Magic Clean lagayein',
+      needsPolish: 'Awaz theek hai — Magic Clean aur saaf karega',
+      soundsGood: 'Behtareen awaz — studio polish ke liye taiyar',
+    },
+    diagIssues: {
+      heavyNoise: 'Background shor zyada hai',
+      moderateNoise: 'Halka pankha / kamray ka shor',
+      humDetected: 'Bijli / charger ki bhan-bhan',
+      lowRumble: 'Neeche wali gari / AC ki goonj',
+      tooQuiet: 'Awaz halki hai',
+      clipping: 'Awaz phat rahi hai (clipping)',
+      harshness: 'Tez "s" / chubhne wala hiss',
+      cleanGood: 'Recording level aur safai achi hai',
+    },
+
+    reportTitle: 'Magic Clean Report Card',
+    reportCleanerWord: 'saaf',
+    reportScoreLabel: 'Voice Score',
+    reportNoiseFloorLabel: 'Pause floor (80 ms paired, matched)',
+    reportRawFloorLabel: 'Asli pause floor',
+    reportWholeFileFloorLabel: 'Whole-file 20% floor',
+    reportPauseMetaLabel: 'Paired pause frames',
+    reportVadSuffix: 'VAD-guided',
+    reportSelfCorrectedNote: 'Pehle pass ke baad waqfon mein shor zyada tha, is liye aik extra safai pass khud chalaya gaya.',
+    reportLoudnessLabel: 'Loudness (LUFS)',
+    reportDurationLabel: 'Muddat',
+    reportPeakClipLabel: 'Peak & Clipping',
+    reportClipFixedYes: 'Clipping theek hui: Haan',
+    reportClipNone: 'Koi clipping nahi',
+    reportClipReduced: 'Peaks control ho gaye',
+    reportFallbackNote: 'Is device/browser par RNNoise neural cleaner nahi chal saka, is liye Studio Clean (3-pass DSP) chala hai.',
+    reportFormulaNote: 'Paired 80 ms pause-frame dB = (beforeFloor − beforeLUFS) − (afterFloor − afterLUFS). "% saaf" = 1 − 10^(−dB / 10), max 99%.',
+
+    micModalTitle: 'Record aur Mic Check',
+    micModalSubtitle: 'Recording se pehle live tips ke sath mic check karein — 100% local.',
+    micCloseBtn: 'Band Karein',
+    micStartBtn: 'Recording Shuru Karein',
+    micPauseBtn: 'Pause',
+    micResumeBtn: 'Dobara Chalu',
+    micStopBtn: 'Stop aur Sunein',
+    micRerecordBtn: 'Dobara Record',
+    micUseRecordingBtn: 'Yeh recording lagayein',
+    micTryAgainBtn: 'Dobara Koshish',
+    micReadyTitle: 'Recording taiyar hai',
+    micRecordingTag: 'REC',
+    micPausedTag: 'PAUSED',
+    micCheckTag: 'MIC CHECK',
+    micPausedNote: 'Recording ruki hui hai — "Dobara Chalu" dabayein.',
+    micTipIdle: 'Mic test karne ke liye aik second aam awaz mein bolein.',
+    micTipQuiet: 'Awaz halki hai — thoda qareeb aao.',
+    micTipLoud: 'Awaz bohat tez hai — thoda door ho jao.',
+    micTipNoise: 'Shor zyada hai — pankha ya AC band karo agar mumkin ho.',
+    micTipGood: 'Perfect, ab bolo!',
+    micRawCaptureNote: 'Raw mic recording active (echo cancellation, noise suppression aur auto gain band mangi gayi hain).',
+    micBrowserForcedPrefix: 'Note: browser ne khud on rakha hai:',
+    micDeniedTitle: 'Mic ki ijazat chahiye',
+    micDeniedBody: 'Browser ki address bar mein lock icon dabayein → Microphone → Allow karein, phir Dobara Koshish dabayein. Chahein to file upload bhi kar sakte hain.',
+    micUnsupported: 'Is browser mein mic recording support nahi hai. File upload karein.',
+
+    quickGuideBannerTitle: 'Aasaan 3-Step Guide (Roman Urdu)',
+    quickGuideBannerLine: '1. Awaz daalo ya record karo  ·  2. Magic Clean dabao  ·  3. Green button se download karo',
   },
 };

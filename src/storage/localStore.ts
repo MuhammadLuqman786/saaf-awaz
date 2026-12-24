@@ -1,14 +1,17 @@
 import { DEFAULT_SETTINGS } from '../presets';
 import type {
   AudioSettings,
+  CleanEngineMode,
   CustomPreset,
   EqPresetId,
   ExportFormat,
   Language,
   LoudnessProfile,
   LoudnessTarget,
+  MagicReport,
   PresetId,
   ReverbMode,
+  VoiceDiagnosis,
 } from '../types';
 
 const DB_NAME = 'saaf_awaz_db';
@@ -17,6 +20,9 @@ const STORE_NAME = 'files';
 const KEY_SOURCE_AUDIO = 'sourceAudio';
 const KEY_LAST_EXPORT = 'lastExport';
 const KEY_BG_MUSIC = 'bgMusic';
+const KEY_DIAGNOSIS = 'voiceDiagnosis';
+const KEY_MAGIC_REPORT = 'magicReport';
+const KEY_CLEANED_AUDIO = 'cleanedAudio';
 const PREFS_KEY = 'saaf_awaz_prefs_v1';
 const CUSTOM_PRESETS_KEY = 'saaf_awaz_custom_presets_v1';
 const HASH_PREFIX = '#saaf=';
@@ -62,6 +68,12 @@ export interface StoredPreferences {
   activePreset: PresetId;
   bypass: boolean;
   loop: boolean;
+  loudnessMatchAB: boolean;
+}
+
+export interface StoredCleanedAudio {
+  blob: Blob;
+  savedAt: number;
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -199,6 +211,48 @@ export async function clearLastExport(): Promise<boolean> {
   return idbDelete(KEY_LAST_EXPORT);
 }
 
+export async function saveDiagnosis(diag: VoiceDiagnosis): Promise<boolean> {
+  return idbSet<VoiceDiagnosis>(KEY_DIAGNOSIS, diag);
+}
+
+export async function loadDiagnosis(): Promise<VoiceDiagnosis | null> {
+  const data = await idbGet<VoiceDiagnosis>(KEY_DIAGNOSIS);
+  if (!data || typeof data.score !== 'number') return null;
+  return data;
+}
+
+export async function clearDiagnosis(): Promise<boolean> {
+  return idbDelete(KEY_DIAGNOSIS);
+}
+
+export async function saveMagicReport(report: MagicReport): Promise<boolean> {
+  return idbSet<MagicReport>(KEY_MAGIC_REPORT, report);
+}
+
+export async function loadMagicReport(): Promise<MagicReport | null> {
+  const data = await idbGet<MagicReport>(KEY_MAGIC_REPORT);
+  if (!data || typeof data.beforeScore !== 'number' || typeof data.afterScore !== 'number') return null;
+  return data;
+}
+
+export async function clearMagicReport(): Promise<boolean> {
+  return idbDelete(KEY_MAGIC_REPORT);
+}
+
+export async function saveCleanedAudio(blob: Blob): Promise<boolean> {
+  return idbSet<StoredCleanedAudio>(KEY_CLEANED_AUDIO, { blob, savedAt: Date.now() });
+}
+
+export async function loadCleanedAudio(): Promise<StoredCleanedAudio | null> {
+  const data = await idbGet<StoredCleanedAudio>(KEY_CLEANED_AUDIO);
+  if (!data || !(data.blob instanceof Blob)) return null;
+  return data;
+}
+
+export async function clearCleanedAudio(): Promise<boolean> {
+  return idbDelete(KEY_CLEANED_AUDIO);
+}
+
 const VALID_PRESETS: PresetId[] = [
   'youtube',
   'reels',
@@ -272,6 +326,9 @@ export function sanitizeSettings(raw: unknown): AudioSettings {
     bgDuckAmount: clampNum(s.bgDuckAmount, DEFAULT_SETTINGS.bgDuckAmount, 0, 100),
     speed: clampNum(s.speed, DEFAULT_SETTINGS.speed, 0.8, 1.5),
     pitchSemitones: clampNum(s.pitchSemitones, DEFAULT_SETTINGS.pitchSemitones, -6, 6),
+    cleanEngineMode: (['auto', 'neural', 'studio'].includes(s.cleanEngineMode as string)
+      ? s.cleanEngineMode
+      : 'auto') as CleanEngineMode,
   };
 }
 
@@ -285,6 +342,7 @@ export function loadPreferences(): StoredPreferences {
     activePreset: 'custom',
     bypass: false,
     loop: false,
+    loudnessMatchAB: true,
   };
 
   try {
@@ -303,6 +361,7 @@ export function loadPreferences(): StoredPreferences {
       activePreset,
       bypass: Boolean(parsed.bypass),
       loop: Boolean(parsed.loop),
+      loudnessMatchAB: typeof parsed.loudnessMatchAB === 'boolean' ? parsed.loudnessMatchAB : true,
       settings: sanitizeSettings(parsed.settings),
     };
   } catch {

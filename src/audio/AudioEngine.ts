@@ -2,16 +2,25 @@ import { EQ_FREQUENCIES, LOUDNESS_PROFILES } from '../presets';
 import type {
   AudioFileMeta,
   AudioSettings,
+  MagicEngineKind,
+  MagicReport,
   MeterData,
   NoiseStats,
+  PresetId,
   ReverbMode,
   SilenceRegion,
+  VoiceDiagnosis,
 } from '../types';
+import {
+  analyzeVoiceBuffer,
+  buildMagicReport,
+} from './diagnosis';
 import {
   NOISE_GATE_WORKLET_CODE,
   applyNoiseGateToBuffer,
   applyPitchAndSpeed,
   applyTrimAndSilenceRemoval,
+  computeApproximateLUFS,
   createImpulseResponse,
   dbToGain,
   extractWaveformPeaks,
@@ -19,10 +28,13 @@ import {
   generateSampleVoiceBuffer,
   mixBackgroundMusicWithDucking,
 } from './dsp';
+import { runRnnoiseDenoise } from './rnnoiseClient';
 import {
+  applyConfidentPauseGateInPlace,
   applyMouthClickRepair,
   applySpectralDeReverb,
   cutRegionsWithCrossfade,
+  masterVoiceBufferInPlace,
   measureNoiseStats,
   normalizeToLoudnessSpec,
   runStudioCleanPipeline,
@@ -84,6 +96,8 @@ export class AudioEngine {
   private isPlaying = false;
   private loop = false;
   private bypass = false;
+  private loudnessMatchAB = true;
+  private matchGainLinear = 1;
   private startTimeCtx = 0;
   private offsetSec = 0;
   private currentPlaybackRate = 1;
@@ -268,9 +282,16 @@ export class AudioEngine {
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.55;
 
-    // Connect Original (Bypass) path
+    // Connect Original (Bypass) path through a transparent safety limiter so loudness-matched A/B never clips
+    const drySafetyLimiter = ctx.createDynamicsCompressor();
+    drySafetyLimiter.threshold.value = -0.8;
+    drySafetyLimiter.knee.value = 1;
+    drySafetyLimiter.ratio.value = 20;
+    drySafetyLimiter.attack.value = 0.002;
+    drySafetyLimiter.release.value = 0.06;
     input.connect(dryBypassGain);
-    dryBypassGain.connect(outputBus);
+    dryBypassGain.connect(drySafetyLimiter);
+    drySafetyLimiter.connect(outputBus);
 
     // Connect Processed path (dry live voice feeds `input`; optional pre-cleaned buffer feeds `cleanInput`)
     input.connect(preAnalyser);
@@ -469,12 +490,15 @@ export class AudioEngine {
       mouthClickRepair: settings.mouthClickRepair,
       targetLufs: spec.targetLufs ?? -14.5,
       ceilingDb: spec.ceilingDb,
+      polishStrength: 'full',
       onProgress,
     });
     this.cleanedBuffer = cleaned;
     this.cleanedPeaks = extractWaveformPeaks(cleaned, 200);
     this.studioCleanActive = true;
     this.lastNoiseStats = stats;
+    this.recomputeMatchGain();
+    this.updateBypassGains();
 
     // Hot-swap active playback seamlessly if user is currently playing
     if (this.isPlaying) {
@@ -485,11 +509,328 @@ export class AudioEngine {
     return { peaks: this.cleanedPeaks, stats };
   }
 
+  public analyzeCurrentBuffer(): VoiceDiagnosis | null {
+    if (!this.buffer) return null;
+    return analyzeVoiceBuffer(this.buffer);
+  }
+
+  public async runMagicClean(
+    settings: AudioSettings,
+    presetUsed: Exclude<PresetId, 'custom'>,
+    beforeDiagInput: VoiceDiagnosis | null,
+    onProgress?: (pct: number, stage: string, isLoadingNeural?: boolean) => void,
+    abortSignal?: AbortSignal,
+  ): Promise<{
+    peaks: Float32Array;
+    stats: NoiseStats;
+    report: MagicReport;
+    afterDiag: VoiceDiagnosis;
+    cleanedBuffer: AudioBuffer;
+  }> {
+    if (!this.buffer) throw new Error('No audio loaded');
+    const ctx = await this.ensureContext(false);
+    const spec = LOUDNESS_PROFILES[settings.loudnessProfile] ?? LOUDNESS_PROFILES.youtube;
+    const targetLufs = spec.targetLufs ?? -14.5;
+    const ceilingDb = spec.ceilingDb;
+    const beforeDiag = beforeDiagInput ?? analyzeVoiceBuffer(this.buffer);
+    const mode = settings.cleanEngineMode ?? 'auto';
+    const isHeavyNoise =
+      beforeDiag.snrDb < 18 ||
+      beforeDiag.issues.includes('heavyNoise') ||
+      (beforeDiag.noiseFloorDb - beforeDiag.lufs) > -20;
+
+    const logStage = (stageName: string, buf: AudioBuffer, vad?: Float32Array) => {
+      const ch0 = buf.getChannelData(0);
+      let sq = 0;
+      let pk = 0;
+      for (let i = 0; i < ch0.length; i++) {
+        const s = ch0[i];
+        sq += s * s;
+        const a = Math.abs(s);
+        if (a > pk) pk = a;
+      }
+      const rmsDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, Math.sqrt(sq / Math.max(1, ch0.length)))));
+      const peakDb = Math.max(-90, 20 * Math.log10(Math.max(1e-5, pk)));
+      const st = measureNoiseStats(this.buffer!, buf, vad);
+      console.info(`[SaafAwaz:Stage] ${stageName}`, {
+        rmsDb: Number(rmsDb.toFixed(1)),
+        peakDb: Number(peakDb.toFixed(1)),
+        pauseBeforeDb: Number(st.beforeFloorDb.toFixed(1)),
+        pauseAfterDb: Number(st.afterFloorDb.toFixed(1)),
+        matchedAfterDb: Number(st.afterFloorMatchedDb.toFixed(1)),
+        lufs: Number(st.afterLufs.toFixed(1)),
+        matchedRedDb: Number(st.reductionDb.toFixed(1)),
+        usedVad: st.usedVadForMeasurement,
+      });
+    };
+
+    logStage('1. original', this.buffer);
+
+    let finalBuffer: AudioBuffer;
+    let stats: NoiseStats;
+    let engineKind: MagicEngineKind = 'studio';
+    let engineUsedLabel = 'Studio Clean';
+    let usedFallback = false;
+    let fallbackReason: string | undefined;
+    let rnnoisePasses: number | undefined;
+    let rnnoiseFloorDeltaDb: number | undefined;
+    let rnnoiseVad: Float32Array | undefined;
+    let selfCorrectedPass = false;
+
+    const tryNeural = mode === 'auto' || mode === 'neural';
+
+    if (tryNeural) {
+      try {
+        onProgress?.(4, 'loading_neural', true);
+        // Run RNNoise pass 1 first and inspect real delay-compensated pause-frame floor delta
+        const rn1 = await runRnnoiseDenoise(ctx, this.buffer, {
+          passes: 1,
+          abortSignal,
+          onProgress: (info) => {
+            if (info.stage === 'loading') {
+              onProgress?.(Math.min(16, Math.max(4, info.progress)), 'loading_neural', true);
+            } else {
+              const span = mode === 'auto' ? 24 : 78;
+              onProgress?.(Math.round(10 + (info.progress / 100) * span), 'neural_clean', false);
+            }
+          },
+        });
+
+        let neuralBuf = rn1.buffer;
+        rnnoiseVad = rn1.vadProbs;
+        rnnoisePasses = 1;
+        rnnoiseFloorDeltaDb = rn1.metrics.floorDeltaDb;
+        logStage('2. after RNNoise pass1', neuralBuf, rnnoiseVad);
+
+        // Guard only against genuinely dead/corrupt RNNoise output (allow >22 dB real noise removal!)
+        const beforeRmsLin = Math.pow(10, rn1.metrics.beforeRmsDb / 20);
+        const afterRmsLin = Math.pow(10, rn1.metrics.afterRmsDb / 20);
+        if (beforeRmsLin > 1e-4 && (rn1.metrics.afterRmsDb < -68 || afterRmsLin < beforeRmsLin * 0.015)) {
+          throw new Error('RNNoise over-attenuated audio; switching to Studio Clean');
+        }
+
+        // On heavy street/crowd noise where pass 1 removed < 8 dB pause floor, run a 2nd RNNoise pass
+        if (mode === 'auto' && isHeavyNoise && rn1.metrics.floorDeltaDb < 8.0) {
+          const rn2 = await runRnnoiseDenoise(ctx, neuralBuf, {
+            passes: 1,
+            abortSignal,
+            onProgress: (info) => {
+              onProgress?.(Math.round(34 + (info.progress / 100) * 16), 'neural_clean', false);
+            },
+          });
+          const after2Lin = Math.pow(10, rn2.metrics.afterRmsDb / 20);
+          if (rn2.metrics.afterRmsDb >= -68 && after2Lin >= beforeRmsLin * 0.025) {
+            neuralBuf = rn2.buffer;
+            rnnoisePasses = 2;
+            rnnoiseFloorDeltaDb = rn1.metrics.beforeFloorDb - rn2.metrics.afterFloorDb;
+            logStage('3. after RNNoise pass2', neuralBuf, rnnoiseVad);
+          }
+        }
+
+        if (abortSignal?.aborted) {
+          throw new DOMException('Cancelled', 'AbortError');
+        }
+
+        if (mode === 'neural') {
+          onProgress?.(94, 'mastering', false);
+          masterVoiceBufferInPlace(neuralBuf, {
+            beforeLufs: beforeDiag.lufs,
+            targetLufs,
+            ceilingDb,
+            gentleComp: true,
+          });
+          finalBuffer = neuralBuf;
+          stats = measureNoiseStats(this.buffer, finalBuffer, rnnoiseVad);
+          engineKind = 'neural';
+          engineUsedLabel = 'Smart Neural Clean (RNNoise)';
+        } else {
+          // Auto: RNNoise first (delay-compensated), then FULL 3-pass Studio Clean guided by original pauses
+          const polished = await runStudioCleanPipeline(ctx, neuralBuf, {
+            deReverbStrength: Math.max(isHeavyNoise ? 32 : 20, settings.deReverb),
+            humRemoval: settings.humRemoval50 || beforeDiag.humDetected,
+            mouthClickRepair: settings.mouthClickRepair,
+            targetLufs,
+            ceilingDb,
+            polishStrength: 'full',
+            heavyNoise: isHeavyNoise,
+            rnnoiseVad,
+            measureAgainst: this.buffer,
+            abortSignal,
+            onProgress: (pct) => {
+              onProgress?.(Math.round(50 + (pct / 100) * 40), 'studio_polish', false);
+            },
+          });
+          finalBuffer = polished.cleaned;
+          stats = polished.stats;
+          engineKind = 'neural+studio';
+          engineUsedLabel = 'Smart Neural Clean (RNNoise) + Studio Clean (3-pass)';
+          logStage('4. after Studio Clean 3-pass', finalBuffer, rnnoiseVad);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        // Graceful honest fallback to full 3-pass Studio Clean
+        usedFallback = true;
+        fallbackReason = err instanceof Error ? err.message : 'Smart neural cleaner unavailable';
+        onProgress?.(8, 'fallback_studio', false);
+        const fallback = await runStudioCleanPipeline(ctx, this.buffer, {
+          deReverbStrength: Math.max(isHeavyNoise ? 32 : 20, settings.deReverb),
+          humRemoval: settings.humRemoval50 || beforeDiag.humDetected,
+          mouthClickRepair: settings.mouthClickRepair,
+          targetLufs,
+          ceilingDb,
+          polishStrength: 'full',
+          heavyNoise: isHeavyNoise,
+          abortSignal,
+          onProgress: (pct) => {
+            onProgress?.(Math.round(8 + (pct / 100) * 84), 'studio_clean', false);
+          },
+        });
+        finalBuffer = fallback.cleaned;
+        stats = fallback.stats;
+        engineKind = 'studio';
+        engineUsedLabel = 'Studio Clean';
+        logStage('4. after fallback Studio Clean 3-pass', finalBuffer);
+      }
+    } else {
+      const studioOnly = await runStudioCleanPipeline(ctx, this.buffer, {
+        deReverbStrength: Math.max(isHeavyNoise ? 32 : 20, settings.deReverb),
+        humRemoval: settings.humRemoval50 || beforeDiag.humDetected,
+        mouthClickRepair: settings.mouthClickRepair,
+        targetLufs,
+        ceilingDb,
+        polishStrength: 'full',
+        heavyNoise: isHeavyNoise,
+        abortSignal,
+        onProgress: (pct) => {
+          onProgress?.(Math.round(4 + (pct / 100) * 88), 'studio_clean', false);
+        },
+      });
+      finalBuffer = studioOnly.cleaned;
+      stats = studioOnly.stats;
+      engineKind = 'studio';
+      engineUsedLabel = 'Studio Clean';
+      logStage('4. after Studio Clean 3-pass', finalBuffer);
+    }
+
+    // SELF-CORRECTING MAGIC CLEAN:
+    // If loudness-matched pause-frame reduction is still < 6 dB on a noisy/heavy-noise recording,
+    // automatically apply a confident non-speech pause-frame gate (-26 dB with 14ms lookahead & smooth ramps)
+    // and (when safe) an extra RNNoise pass, then re-measure on the exact same original pause frames!
+    if (stats.reductionDb < 6.0 && (isHeavyNoise || stats.beforeRelFloorDb > -24)) {
+      selfCorrectedPass = true;
+      onProgress?.(93, 'studio_polish', false);
+
+      // Try an extra RNNoise pass only if neural succeeded earlier and hasn't already dropped floor heavily
+      if (!usedFallback && tryNeural && rnnoisePasses === 1 && mode === 'auto') {
+        try {
+          const extraRn = await runRnnoiseDenoise(ctx, finalBuffer, {
+            passes: 1,
+            abortSignal,
+          });
+          const beforeLin = Math.pow(10, extraRn.metrics.beforeRmsDb / 20);
+          const afterLin = Math.pow(10, extraRn.metrics.afterRmsDb / 20);
+          if (extraRn.metrics.afterRmsDb >= -60 && afterLin >= beforeLin * 0.15) {
+            finalBuffer = extraRn.buffer;
+            rnnoisePasses = (rnnoisePasses ?? 1) + 1;
+            logStage('5a. after self-correct RNNoise', finalBuffer, rnnoiseVad);
+          }
+        } catch {
+          // Proceed directly with confident pause-frame gate
+        }
+      }
+
+      // Strong smooth downward gating on confident non-speech pause regions (-26 dB floor, 14ms lookahead)
+      applyConfidentPauseGateInPlace(finalBuffer, this.buffer, {
+        attenuationDb: -26,
+        rnnoiseVad,
+        pauseFraction: 0.22,
+      });
+      normalizeToLoudnessSpec(finalBuffer, targetLufs, ceilingDb);
+      stats = measureNoiseStats(this.buffer, finalBuffer, rnnoiseVad);
+
+      // If still < 8 dB (e.g. very short breaths), deepen confident pause floor slightly to -30 dB
+      if (stats.reductionDb < 8.0) {
+        applyConfidentPauseGateInPlace(finalBuffer, this.buffer, {
+          attenuationDb: -18,
+          rnnoiseVad,
+          pauseFraction: 0.16,
+        });
+        normalizeToLoudnessSpec(finalBuffer, targetLufs, ceilingDb);
+        stats = measureNoiseStats(this.buffer, finalBuffer, rnnoiseVad);
+      }
+
+      logStage('5. after self-correcting pause gate', finalBuffer, rnnoiseVad);
+    }
+
+    logStage('6. final buffer (sent to export)', finalBuffer, rnnoiseVad);
+
+    const afterDiag = analyzeVoiceBuffer(finalBuffer);
+    const report = buildMagicReport({
+      beforeDiag,
+      afterDiag,
+      stats,
+      engineKind,
+      engineUsedLabel,
+      usedFallback,
+      fallbackReason,
+      rnnoisePasses,
+      rnnoiseFloorDeltaDb,
+      selfCorrectedPass,
+      durationSec: finalBuffer.duration,
+      presetUsed,
+    });
+
+    this.cleanedBuffer = finalBuffer;
+    this.cleanedPeaks = extractWaveformPeaks(finalBuffer, 200);
+    this.studioCleanActive = true;
+    this.lastNoiseStats = stats;
+    this.recomputeMatchGain();
+    this.updateBypassGains();
+
+    onProgress?.(100, 'done', false);
+
+    if (this.isPlaying) {
+      const savedOffset = this.getCurrentTime();
+      this.offsetSec = savedOffset;
+      await this.play();
+    }
+
+    return {
+      peaks: this.cleanedPeaks,
+      stats,
+      report,
+      afterDiag,
+      cleanedBuffer: finalBuffer,
+    };
+  }
+
+  public async restoreCleanedBuffer(blob: Blob, stats?: NoiseStats | null): Promise<Float32Array | null> {
+    if (!this.buffer) return null;
+    try {
+      const ctx = await this.ensureContext(false);
+      const ab = await blob.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(ab);
+      this.cleanedBuffer = decoded;
+      this.cleanedPeaks = extractWaveformPeaks(decoded, 200);
+      this.studioCleanActive = true;
+      this.lastNoiseStats = stats ?? measureNoiseStats(this.buffer, decoded);
+      this.recomputeMatchGain();
+      this.updateBypassGains();
+      return this.cleanedPeaks;
+    } catch {
+      return null;
+    }
+  }
+
   public clearStudioClean(): void {
     this.studioCleanActive = false;
     this.cleanedBuffer = null;
     this.cleanedPeaks = new Float32Array(0);
     this.lastNoiseStats = null;
+    this.matchGainLinear = 1;
+    this.updateBypassGains();
     if (this.isPlaying) {
       const savedOffset = this.getCurrentTime();
       this.offsetSec = savedOffset;
@@ -563,13 +904,37 @@ export class AudioEngine {
     }
   }
 
-  public setBypass(bypass: boolean): void {
-    this.bypass = bypass;
+  private recomputeMatchGain(): void {
+    if (!this.buffer || !this.cleanedBuffer) {
+      this.matchGainLinear = 1;
+      return;
+    }
+    const bLufs = this.lastNoiseStats?.beforeLufs ?? computeApproximateLUFS(this.buffer);
+    const aLufs = this.lastNoiseStats?.afterLufs ?? computeApproximateLUFS(this.cleanedBuffer);
+    const diffDb = Math.max(-12, Math.min(12, aLufs - bLufs));
+    this.matchGainLinear = dbToGain(diffDb);
+  }
+
+  private updateBypassGains(): void {
     if (!this.ctx || !this.chain) return;
     const now = this.ctx.currentTime;
-    // Fast smooth crossfade eliminates clicks when toggling Before / After live
-    this.chain.dryBypassGain.gain.setTargetAtTime(bypass ? 1 : 0, now, 0.015);
-    this.chain.wetProcessGain.gain.setTargetAtTime(bypass ? 0 : 1, now, 0.015);
+    const useMatch = this.loudnessMatchAB && this.studioCleanActive && this.cleanedBuffer !== null;
+    const dryTarget = this.bypass ? (useMatch ? this.matchGainLinear : 1) : 0;
+    const wetTarget = this.bypass ? 0 : 1;
+    // Fast smooth crossfade eliminates clicks when toggling Loudness-matched A/B live
+    this.chain.dryBypassGain.gain.setTargetAtTime(dryTarget, now, 0.015);
+    this.chain.wetProcessGain.gain.setTargetAtTime(wetTarget, now, 0.015);
+  }
+
+  public setLoudnessMatchAB(enabled: boolean): void {
+    this.loudnessMatchAB = enabled;
+    this.recomputeMatchGain();
+    this.updateBypassGains();
+  }
+
+  public setBypass(bypass: boolean): void {
+    this.bypass = bypass;
+    this.updateBypassGains();
   }
 
   public applySettings(settings: AudioSettings): void {

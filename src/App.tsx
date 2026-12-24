@@ -2,23 +2,31 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import {
   Activity,
   CheckCircle2,
+  ChevronDown,
   Columns2,
+  Cpu,
+  Download,
+  ExternalLink,
   FileAudio,
   Film,
   Loader2,
+  Mic,
   Pause,
   Play,
   Repeat,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
   Upload,
   Volume2,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { AudioEngine } from './audio/AudioEngine';
+import { pickSettingsFromDiagnosis } from './audio/diagnosis';
 import {
   detectSilenceRegions,
   encodeMp3,
@@ -29,32 +37,43 @@ import {
 import { findFillerWordRegions } from './audio/studioDsp';
 import { exportCleanedVideo, pickSupportedVideoMime } from './audio/videoExport';
 import { CleanControls } from './components/CleanControls';
+import { MagicReportCard, TrafficLightCard } from './components/DiagnosisReport';
 import { EqCard } from './components/EqCard';
 import { ExportCard, type VideoExportUiState } from './components/ExportCard';
 import { GuideSection } from './components/GuideSection';
 import { LevelMeter } from './components/LevelMeter';
 import { LiveTimeReadout } from './components/LiveTimeReadout';
+import { MicCheckRecorder } from './components/MicCheckRecorder';
 import { MobilePlayerBar } from './components/MobilePlayerBar';
 import { MoreToolsSection, type MoreToolTab } from './components/MoreToolsSection';
 import { PresetGrid } from './components/PresetGrid';
 import { SpaceCard } from './components/SpaceCard';
 import { WaveformDisplay } from './components/WaveformDisplay';
 import { usePWAInstall } from './hooks/usePWAInstall';
-import { TRANSLATIONS } from './i18n';
+import { TRANSLATIONS, type Translations } from './i18n';
 import { DEFAULT_SETTINGS, EQ_PRESETS, LOUDNESS_PROFILES, PRESET_CONFIGS } from './presets';
 import {
   clearBgMusic,
+  clearCleanedAudio,
+  clearDiagnosis,
   clearLastExport,
+  clearMagicReport,
   clearSourceAudio,
   loadBgMusic,
+  loadCleanedAudio,
   loadCustomPresets,
+  loadDiagnosis,
   loadLastExport,
+  loadMagicReport,
   loadPreferences,
   loadSourceAudio,
   readSettingsFromUrlHash,
   saveBgMusic,
+  saveCleanedAudio,
   saveCustomPresets,
+  saveDiagnosis,
   saveLastExport,
+  saveMagicReport,
   savePreferences,
   saveSourceAudio,
   type StoredPreferences,
@@ -64,6 +83,7 @@ import type {
   AudioSettings,
   BatchItem,
   BgMusicMeta,
+  CleanEngineMode,
   CustomPreset,
   EqPresetId,
   ExportFormat,
@@ -71,6 +91,7 @@ import type {
   Language,
   LoudnessProfile,
   LoudnessTarget,
+  MagicReport,
   MeterData,
   NoiseStats,
   PresetId,
@@ -78,6 +99,7 @@ import type {
   ReadyVideoExport,
   SilenceRegion,
   TranscriptCue,
+  VoiceDiagnosis,
 } from './types';
 
 const IDLE_METER: MeterData = {
@@ -166,6 +188,18 @@ export default function App() {
   const [readyVideoExport, setReadyVideoExport] = useState<ReadyVideoExport | null>(null);
   const [transcriptCues, setTranscriptCues] = useState<TranscriptCue[]>([]);
 
+  // Magic Clean, Diagnosis, Report Card, Mic Check & Advanced Accordion
+  const [diagnosis, setDiagnosis] = useState<VoiceDiagnosis | null>(null);
+  const [magicReport, setMagicReport] = useState<MagicReport | null>(null);
+  const [magicBusy, setMagicBusy] = useState(false);
+  const [magicProgress, setMagicProgress] = useState(0);
+  const [magicStageKey, setMagicStageKey] = useState<keyof Translations['magicCleanStages']>('loading_neural');
+  const [magicError, setMagicError] = useState<string | null>(null);
+  const [micModalOpen, setMicModalOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [loudnessMatchAB, setLoudnessMatchAB] = useState<boolean>(initPrefs.loudnessMatchAB);
+  const [quickFormat, setQuickFormat] = useState<ExportFormat>('mp3');
+
   // More Tools state
   const [moreToolTab, setMoreToolTab] = useState<MoreToolTab>('silence');
   const [bgMusicMeta, setBgMusicMeta] = useState<BgMusicMeta | null>(null);
@@ -176,6 +210,7 @@ export default function App() {
   const [batchProcessing, setBatchProcessing] = useState<boolean>(false);
 
   const engineRef = useRef<AudioEngine | null>(null);
+  const magicAbortRef = useRef<AbortController | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoUrlRef = useRef<string | null>(null);
   const videoExportUrlRef = useRef<string | null>(null);
@@ -196,7 +231,7 @@ export default function App() {
   }, []);
 
   settingsRef.current = settings;
-  prefsRef.current = { lang, settings, activePreset, bypass, loop };
+  prefsRef.current = { lang, settings, activePreset, bypass, loop, loudnessMatchAB };
 
   const t = TRANSLATIONS[lang];
 
@@ -210,6 +245,7 @@ export default function App() {
     engine.applySettings(settingsRef.current);
     engine.setLoop(prefsRef.current.loop);
     engine.setBypass(prefsRef.current.bypass);
+    engine.setLoudnessMatchAB(prefsRef.current.loudnessMatchAB);
     engineRef.current = engine;
 
     let cancelled = false;
@@ -223,13 +259,39 @@ export default function App() {
 
     (async () => {
       try {
-        const [savedSource, savedExport, savedBgMusic] = await Promise.all([
+        const [savedSource, savedExport, savedBgMusic, savedDiag, savedReport, savedCleaned] = await Promise.all([
           loadSourceAudio(),
           loadLastExport(),
           loadBgMusic(),
+          loadDiagnosis(),
+          loadMagicReport(),
+          loadCleanedAudio(),
         ]);
 
         if (cancelled) return;
+
+        if (savedDiag) {
+          setDiagnosis(savedDiag);
+        }
+        if (savedReport) {
+          setMagicReport(savedReport);
+          const lufsShift = (savedReport.beforeLufs > -55 && savedReport.afterLufs > -55)
+            ? savedReport.afterLufs - savedReport.beforeLufs
+            : 0;
+          const beforeRel = savedReport.beforeRelFloorDb ?? (savedReport.beforeFloorDb - savedReport.beforeLufs);
+          const afterRel = savedReport.afterRelFloorDb ?? (savedReport.afterFloorDb - savedReport.afterLufs);
+          setNoiseStats({
+            beforeFloorDb: savedReport.beforeFloorDb,
+            afterFloorDb: savedReport.afterFloorDb,
+            beforeRelFloorDb: beforeRel,
+            afterRelFloorDb: afterRel,
+            afterFloorMatchedDb: savedReport.afterFloorMatchedDb ?? Math.max(-90, Math.min(0, savedReport.afterFloorDb - lufsShift)),
+            rawReductionDb: savedReport.rawReductionDb ?? (savedReport.beforeFloorDb - savedReport.afterFloorDb),
+            reductionDb: Math.max(0, beforeRel - afterRel),
+            beforeLufs: savedReport.beforeLufs,
+            afterLufs: savedReport.afterLufs,
+          });
+        }
 
         // Restore persisted background music in background (never blocks UI)
         if (savedBgMusic) {
@@ -327,6 +389,47 @@ export default function App() {
               setStaticTime(0);
               setFileRestored(true);
 
+              // Run auto-diagnosis if none was saved yet
+              if (!savedDiag) {
+                const freshDiag = engine.analyzeCurrentBuffer();
+                if (freshDiag) {
+                  setDiagnosis(freshDiag);
+                  void saveDiagnosis(freshDiag);
+                }
+              }
+
+              // Restore cleaned audio buffer for seamless Loudness-matched A/B after reload
+              if (savedCleaned?.blob) {
+                const restoredPeaks = await engine.restoreCleanedBuffer(
+                  savedCleaned.blob,
+                  savedReport
+                    ? (() => {
+                        const lufsShift = (savedReport.beforeLufs > -55 && savedReport.afterLufs > -55)
+                          ? savedReport.afterLufs - savedReport.beforeLufs
+                          : 0;
+                        const beforeRel = savedReport.beforeRelFloorDb ?? (savedReport.beforeFloorDb - savedReport.beforeLufs);
+                        const afterRel = savedReport.afterRelFloorDb ?? (savedReport.afterFloorDb - savedReport.afterLufs);
+                        return {
+                          beforeFloorDb: savedReport.beforeFloorDb,
+                          afterFloorDb: savedReport.afterFloorDb,
+                          beforeRelFloorDb: beforeRel,
+                          afterRelFloorDb: afterRel,
+                          afterFloorMatchedDb: savedReport.afterFloorMatchedDb ?? Math.max(-90, Math.min(0, savedReport.afterFloorDb - lufsShift)),
+                          rawReductionDb: savedReport.rawReductionDb ?? (savedReport.beforeFloorDb - savedReport.afterFloorDb),
+                          reductionDb: Math.max(0, beforeRel - afterRel),
+                          beforeLufs: savedReport.beforeLufs,
+                          afterLufs: savedReport.afterLufs,
+                        };
+                      })()
+                    : null,
+                );
+                if (restoredPeaks && !cancelled && fileLoadGenRef.current === restoreGen) {
+                  setCleanedPeaks(restoredPeaks);
+                  setStudioCleanActive(true);
+                  setWaveformCompareMode('sideBySide');
+                }
+              }
+
               // Backfill cached peaks for older saved files so subsequent reloads are instant
               if (!hasCachedPreview) {
                 void saveSourceAudio({
@@ -391,6 +494,7 @@ export default function App() {
         videoExportUrlRef.current = null;
       }
       videoAbortRef.current?.abort();
+      magicAbortRef.current?.abort();
       for (const u of batchUrlsRef.current) {
         URL.revokeObjectURL(u);
       }
@@ -413,6 +517,10 @@ export default function App() {
   }, [bypass]);
 
   useEffect(() => {
+    engineRef.current?.setLoudnessMatchAB(loudnessMatchAB);
+  }, [loudnessMatchAB]);
+
+  useEffect(() => {
     if (persistTimerRef.current !== null) {
       window.clearTimeout(persistTimerRef.current);
     }
@@ -420,7 +528,7 @@ export default function App() {
       persistTimerRef.current = null;
       savePreferences(prefsRef.current);
     }, 200);
-  }, [lang, settings, activePreset, bypass, loop]);
+  }, [lang, settings, activePreset, bypass, loop, loudnessMatchAB]);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -434,14 +542,22 @@ export default function App() {
   }, []);
 
   const clearStudioState = useCallback(() => {
+    magicAbortRef.current?.abort();
+    magicAbortRef.current = null;
     setCleanedPeaks(new Float32Array(0));
     setStudioCleanActive(false);
     setStudioCleanBusy(false);
     setStudioCleanProgress(0);
     setStudioCleanStage('');
     setStudioCleanError(null);
+    setMagicBusy(false);
+    setMagicProgress(0);
+    setMagicError(null);
+    setMagicReport(null);
     setNoiseStats(null);
     setWaveformCompareMode('toggle');
+    void clearMagicReport();
+    void clearCleanedAudio();
   }, []);
 
   const clearReadyVideoExport = useCallback(() => {
@@ -498,6 +614,15 @@ export default function App() {
       setBypass(false);
       setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
 
+      // Run instant local auto-diagnosis + traffic-light Voice Score
+      const nextDiag = engine.analyzeCurrentBuffer();
+      setDiagnosis(nextDiag);
+      if (nextDiag) {
+        void saveDiagnosis(nextDiag);
+      } else {
+        void clearDiagnosis();
+      }
+
       // Save original file + cached peaks/metadata to IndexedDB for instant reload restore
       const saved = await saveSourceAudio({
         blob: file,
@@ -539,6 +664,8 @@ export default function App() {
     setVideoUrl(null);
     setBufferVersion((v) => v + 1);
     setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
+    setDiagnosis(null);
+    void clearDiagnosis();
     engine?.clearBuffer();
     clearStudioState();
     clearReadyExport();
@@ -573,6 +700,11 @@ export default function App() {
       setBypass(false);
       setSettings((prev) => ({ ...prev, trimStart: 0, trimEnd: 0 }));
       void clearSourceAudio();
+      const nextDiag = engine.analyzeCurrentBuffer();
+      setDiagnosis(nextDiag);
+      if (nextDiag) {
+        void saveDiagnosis(nextDiag);
+      }
       if (activePreset === 'custom' && settingsRef.current.noiseClean === 0 && settingsRef.current.compressor === 0) {
         const starter = PRESET_CONFIGS.youtube;
         const cloned = { ...starter, eqBands: [...starter.eqBands], trimStart: 0, trimEnd: 0 };
@@ -680,6 +812,193 @@ export default function App() {
     clearStudioState();
   }, [clearStudioState]);
 
+  const handleCancelMagicClean = useCallback(() => {
+    magicAbortRef.current?.abort();
+    magicAbortRef.current = null;
+    setMagicBusy(false);
+    setMagicProgress(0);
+  }, []);
+
+  const handleRunMagicClean = useCallback(async (overrideFormat?: ExportFormat) => {
+    const engine = engineRef.current;
+    if (!engine || !fileMeta || !engine.hasBuffer() || magicBusy) return;
+
+    const controller = new AbortController();
+    magicAbortRef.current?.abort();
+    magicAbortRef.current = controller;
+
+    setMagicBusy(true);
+    setMagicError(null);
+    setMagicProgress(3);
+    setMagicStageKey('loading_neural');
+
+    try {
+      const currentSettings = settingsRef.current;
+      const diag = diagnosis ?? engine.analyzeCurrentBuffer();
+      let tunedPreset: Exclude<PresetId, 'custom'> = activePreset === 'custom' ? 'youtube' : activePreset;
+      let tunedSettings = currentSettings;
+
+      // Auto-pick best preset/settings from diagnosis
+      if (diag) {
+        const picked = pickSettingsFromDiagnosis(diag, currentSettings);
+        tunedPreset = picked.preset;
+        tunedSettings = picked.settings;
+        setSettings(tunedSettings);
+        setActivePreset(tunedPreset);
+        engine.applySettings(tunedSettings);
+        setDiagnosis(diag);
+        void saveDiagnosis(diag);
+      }
+
+      const result = await engine.runMagicClean(
+        tunedSettings,
+        tunedPreset,
+        diag,
+        (pct, stageKey) => {
+          setMagicProgress(pct);
+          if (
+            stageKey === 'loading_neural' ||
+            stageKey === 'neural_clean' ||
+            stageKey === 'studio_polish' ||
+            stageKey === 'fallback_studio' ||
+            stageKey === 'studio_clean' ||
+            stageKey === 'mastering' ||
+            stageKey === 'done'
+          ) {
+            setMagicStageKey(stageKey);
+          }
+        },
+        controller.signal,
+      );
+
+      if (controller.signal.aborted) return;
+
+      setCleanedPeaks(result.peaks);
+      setNoiseStats(result.stats);
+      setMagicReport(result.report);
+      setStudioCleanActive(true);
+      setBypass(false);
+      setWaveformCompareMode('sideBySide');
+      void saveMagicReport(result.report);
+
+      // Persist cleaned WAV buffer (best-effort) so reload restores Loudness-matched A/B too
+      const cleanWavBlob = encodeWav(result.cleanedBuffer);
+      void saveCleanedAudio(cleanWavBlob);
+
+      // Automatically prepare the persistent green Download Clean Voice button (MP3 default)
+      const fmt: ExportFormat = overrideFormat ?? quickFormat;
+      const mimeType: 'audio/wav' | 'audio/mpeg' = fmt === 'wav' ? 'audio/wav' : 'audio/mpeg';
+      setExportState({
+        status: fmt === 'mp3' ? 'encoding' : 'rendering',
+        format: fmt,
+        progress: fmt === 'mp3' ? 88 : 96,
+        fileSizeBytes: null,
+        fileName: null,
+        errorMessage: null,
+      });
+
+      const base = sanitizeBaseName(fileMeta.name);
+      const outName = `${base}_saaf_awaz_clean.${fmt}`;
+      let exportBlob: Blob;
+      if (fmt === 'wav') {
+        exportBlob = cleanWavBlob;
+      } else {
+        exportBlob = await encodeMp3(result.cleanedBuffer, (p) => {
+          setExportState((prev) => ({
+            ...prev,
+            progress: Math.min(99, 85 + Math.round(p * 0.14)),
+          }));
+        });
+      }
+
+      const normalizedBlob = exportBlob.type === mimeType
+        ? exportBlob
+        : new Blob([exportBlob], { type: mimeType });
+
+      // Dev-console trace confirming export encodes result.cleanedBuffer directly (not original/stale)
+      try {
+        const ch = result.cleanedBuffer.getChannelData(0);
+        let sumSq = 0;
+        let peak = 0;
+        const step = Math.max(1, Math.floor(ch.length / 200000));
+        let count = 0;
+        for (let i = 0; i < ch.length; i += step) {
+          const v = ch[i];
+          const a = Math.abs(v);
+          if (a > peak) peak = a;
+          sumSq += v * v;
+          count++;
+        }
+        const rmsDb = 20 * Math.log10(Math.max(1e-7, Math.sqrt(sumSq / Math.max(1, count))));
+        const peakDb = 20 * Math.log10(Math.max(1e-7, peak));
+        console.info('[SaafAwaz:Export]', {
+          source: 'result.cleanedBuffer',
+          fileName: outName,
+          format: fmt,
+          bytes: normalizedBlob.size,
+          durationSec: Number(result.cleanedBuffer.duration.toFixed(2)),
+          rmsDb: Number(rmsDb.toFixed(2)),
+          peakDb: Number(peakDb.toFixed(2)),
+          matchedReductionDb: Number(result.stats.reductionDb.toFixed(2)),
+          selfCorrectedPass: Boolean(result.report.selfCorrectedPass),
+          usedVadForMeasurement: Boolean(result.stats.usedVadForMeasurement),
+          pauseFrameCount: result.stats.pauseFrameCount ?? null,
+        });
+      } catch {
+        // Ignore logging issues
+      }
+
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+      }
+      const url = URL.createObjectURL(normalizedBlob);
+      downloadUrlRef.current = url;
+
+      setReadyExport({
+        format: fmt,
+        mimeType,
+        blob: normalizedBlob,
+        url,
+        fileName: outName,
+        fileSizeBytes: normalizedBlob.size,
+        beforeLufs: result.stats.beforeLufs,
+        afterLufs: result.stats.afterLufs,
+      });
+      setExportState({
+        status: 'done',
+        format: fmt,
+        progress: 100,
+        fileSizeBytes: normalizedBlob.size,
+        fileName: outName,
+        errorMessage: null,
+      });
+      const savedExport = await saveLastExport({
+        blob: normalizedBlob,
+        format: fmt,
+        mimeType,
+        fileName: outName,
+        fileSizeBytes: normalizedBlob.size,
+        beforeLufs: result.stats.beforeLufs,
+        afterLufs: result.stats.afterLufs,
+        savedAt: Date.now(),
+      });
+      if (!savedExport) {
+        setStorageWarning(true);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setMagicProgress(0);
+        return;
+      }
+      setMagicError(TRANSLATIONS[lang].magicCleanError);
+    } finally {
+      if (magicAbortRef.current === controller) {
+        magicAbortRef.current = null;
+      }
+      setMagicBusy(false);
+    }
+  }, [fileMeta, magicBusy, diagnosis, activePreset, quickFormat, lang]);
+
   // Spacebar toggles play/pause when not typing or focusing controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -739,6 +1058,7 @@ export default function App() {
       'pitchSemitones',
       'mouthClickRepair',
       'removeFillerWords',
+      'cleanEngineMode',
     ];
     if (!nonPresetKeys.includes(key)) {
       setActivePreset('custom');
@@ -1242,23 +1562,12 @@ export default function App() {
           </a>
 
           <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-[#98A2B3]">
-            <a href="#presets" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navPresets}
-            </a>
-            <a href="#clean" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navClean}
-            </a>
-            <a href="#eq" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navEq}
-            </a>
-            <a href="#space" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navSpace}
-            </a>
-            <a href="#export" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navExport}
-            </a>
-            <a href="#more-tools" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
-              {t.navMore}
+            <a
+              href="#advanced"
+              onClick={() => setAdvancedOpen(true)}
+              className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.advancedSettingsTitle}
             </a>
             <a href="#guide" className="hover:text-[#F2F4F7] transition-colors whitespace-nowrap shrink-0">
               {t.navGuide}
@@ -1382,7 +1691,54 @@ export default function App() {
               : 'studio-card'
           }`}
         >
-          {/* File header / skeleton / empty upload prompt */}
+          {/* Simple 3-Step Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className={`rounded-xl border px-3.5 py-2.5 flex items-center gap-3 ${
+              hasAudio
+                ? 'bg-[#0F2118]/75 border-[#22C55E]/40 text-[#86EFAC]'
+                : 'bg-[#261E11]/80 border-[#F5A524]/45 text-[#FDE68A]'
+            }`}>
+              <span className="w-7 h-7 rounded-full bg-black/35 font-display font-bold text-sm flex items-center justify-center shrink-0">
+                1
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-bold leading-tight">{t.step1Label}</div>
+                <div className="text-[11px] opacity-80 truncate">{t.step1Hint}</div>
+              </div>
+            </div>
+
+            <div className={`rounded-xl border px-3.5 py-2.5 flex items-center gap-3 ${
+              magicReport || studioCleanActive
+                ? 'bg-[#0F2118]/75 border-[#22C55E]/40 text-[#86EFAC]'
+                : hasAudio
+                ? 'bg-[#261E11]/85 border-[#F5A524]/60 text-[#FDE68A]'
+                : 'bg-white/[0.03] border-white/[0.08] text-[#98A2B3]'
+            }`}>
+              <span className="w-7 h-7 rounded-full bg-black/35 font-display font-bold text-sm flex items-center justify-center shrink-0">
+                2
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-bold leading-tight">{t.step2Label}</div>
+                <div className="text-[11px] opacity-80 truncate">{t.step2Hint}</div>
+              </div>
+            </div>
+
+            <div className={`rounded-xl border px-3.5 py-2.5 flex items-center gap-3 ${
+              readyExport
+                ? 'bg-[#0F2118]/85 border-[#22C55E]/60 text-[#86EFAC]'
+                : 'bg-white/[0.03] border-white/[0.08] text-[#98A2B3]'
+            }`}>
+              <span className="w-7 h-7 rounded-full bg-black/35 font-display font-bold text-sm flex items-center justify-center shrink-0">
+                3
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs font-bold leading-tight">{t.step3Label}</div>
+                <div className="text-[11px] opacity-80 truncate">{t.step3Hint}</div>
+              </div>
+            </div>
+          </div>
+
+          {/* File header / skeleton / empty upload + Record prompt */}
           {isCheckingStorage && !hasAudio ? (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-1">
               <div className="flex items-center gap-3 flex-1 min-w-0">
@@ -1395,8 +1751,8 @@ export default function App() {
               <div className="h-11 w-36 rounded-xl studio-shimmer shrink-0" />
             </div>
           ) : !hasAudio ? (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 py-2">
-              <div className="max-w-xl">
+            <div className="flex flex-col gap-5 py-2">
+              <div className="max-w-2xl">
                 <h2 className="text-lg sm:text-xl font-display font-semibold text-[#F2F4F7]">
                   {t.noFileTitle}
                 </h2>
@@ -1405,14 +1761,31 @@ export default function App() {
                   {t.dropHint} · {t.formatsSupported}
                 </p>
               </div>
-              <div className="flex flex-col sm:flex-row gap-3 shrink-0">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="studio-btn min-h-[54px] px-6 py-3 rounded-xl font-semibold text-sm sm:text-base bg-gradient-to-r from-[#F5A524] to-[#FBBF24] hover:from-[#FBBF24] hover:to-[#FCD34D] text-[#090B10] shadow-[0_12px_28px_-10px_rgba(245,165,36,0.65)] flex items-center justify-center gap-2.5 cursor-pointer whitespace-nowrap"
+                  className="studio-btn min-h-[58px] px-5 py-3 rounded-xl font-bold text-sm sm:text-base bg-gradient-to-r from-[#F5A524] to-[#FBBF24] hover:from-[#FBBF24] hover:to-[#FCD34D] text-[#090B10] shadow-[0_12px_28px_-10px_rgba(245,165,36,0.65)] flex items-center justify-center gap-2.5 cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="w-5 h-5" />
-                  <span>{t.openAudio}</span>
+                  <span>{t.uploadShortBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMicModalOpen(true)}
+                  aria-label={t.recordBtn}
+                  className="studio-btn min-h-[58px] px-5 py-3 rounded-xl font-bold text-sm sm:text-base bg-gradient-to-r from-[#EF4444]/90 to-[#DC2626]/90 hover:from-[#F87171] hover:to-[#EF4444] text-white shadow-[0_12px_28px_-10px_rgba(239,68,68,0.55)] flex items-center justify-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Mic className="w-5 h-5" />
+                  <span>{t.recordBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadSample}
+                  className="studio-btn min-h-[58px] px-5 py-3 rounded-xl font-semibold text-sm sm:text-base bg-white/[0.06] hover:bg-white/[0.12] text-[#F2F4F7] border border-white/[0.14] flex items-center justify-center gap-2.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Volume2 className="w-5 h-5 text-[#F5A524]" />
+                  <span>{t.sampleShortBtn}</span>
                 </button>
               </div>
             </div>
@@ -1563,116 +1936,153 @@ export default function App() {
             onSeek={handleSeek}
           />
 
-          {/* Prominent 'Studio Clean' One-Button DSP Isolation Panel */}
-          <div className="rounded-xl bg-gradient-to-br from-[#231B10]/85 via-[#131720]/90 to-[#0D1017]/95 border border-[#F5A524]/35 p-4 flex flex-col gap-3">
+          {/* Auto-Diagnosis + Traffic-Light Voice Score */}
+          {diagnosis && hasAudio && (
+            <TrafficLightCard diagnosis={diagnosis} t={t} />
+          )}
+
+          {/* HUGE UNMISSABLE ✨ MAGIC CLEAN BUTTON */}
+          <div className="rounded-2xl bg-gradient-to-br from-[#2B1F0C]/90 via-[#181B24]/95 to-[#0D1615]/95 border border-[#F5A524]/50 p-4 sm:p-5 flex flex-col gap-3.5 shadow-[0_18px_46px_-22px_rgba(245,165,36,0.55)]">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-display font-bold text-[#F2F4F7]">
-                    {t.studioCleanBtn}
-                  </span>
-                  {studioCleanActive && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4ADE80]">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      {t.studioCleanActive}
-                    </span>
-                  )}
+                <div className="text-lg sm:text-xl font-display font-extrabold text-[#F2F4F7] flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-[#FCD34D] shrink-0" />
+                  <span>{t.magicCleanBtn}</span>
                 </div>
-                <p className="text-xs text-[#CBD5E1]/85 mt-0.5 leading-relaxed">
-                  {t.studioCleanDesc}
+                <p className="text-xs sm:text-sm text-[#FDE68A]/90 mt-0.5">
+                  {t.magicCleanSubtitle}
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={!audioReady || studioCleanBusy}
-                  onClick={() => void handleRunStudioClean()}
-                  className="studio-btn min-h-[50px] px-6 rounded-xl font-bold text-sm bg-gradient-to-r from-[#F5A524] to-[#FCD34D] hover:from-[#FBBF24] hover:to-[#FDE68A] text-[#090B10] shadow-[0_10px_26px_-10px_rgba(245,165,36,0.75)] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                  onClick={() => setMicModalOpen(true)}
+                  aria-label={t.recordBtn}
+                  className="studio-btn min-h-[54px] px-4 rounded-xl text-sm font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-[#F2F4F7] border border-white/[0.14] flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                 >
-                  {studioCleanBusy ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4 h-4" />
-                  )}
-                  <span>{t.studioCleanBtn}</span>
+                  <Mic className="w-4.5 h-4.5 text-[#F87171]" />
+                  <span>{t.recordShortBtn}</span>
                 </button>
-                {studioCleanActive && !studioCleanBusy && (
+                <button
+                  type="button"
+                  disabled={!audioReady || magicBusy}
+                  onClick={() => void handleRunMagicClean()}
+                  className="studio-btn min-h-[58px] px-7 sm:px-9 rounded-xl font-extrabold text-base sm:text-lg bg-gradient-to-r from-[#F5A524] via-[#FBBF24] to-[#FDE047] hover:from-[#FBBF24] hover:to-[#FEF08A] text-[#090B10] shadow-[0_14px_34px_-10px_rgba(245,165,36,0.85)] flex items-center justify-center gap-2.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  {magicBusy ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-5 h-5" />
+                  )}
+                  <span>{magicBusy ? t.magicCleanWorking : t.magicCleanBtn}</span>
+                </button>
+                {magicBusy && (
                   <button
                     type="button"
-                    onClick={handleRevertStudioClean}
-                    className="studio-btn min-h-[50px] px-4 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.11] text-[#E4E7EC] border border-white/[0.12] cursor-pointer whitespace-nowrap"
+                    onClick={handleCancelMagicClean}
+                    className="studio-btn min-h-[54px] px-4 rounded-xl text-xs font-semibold bg-[#2B1519] hover:bg-[#3A1C21] text-[#FCA5A5] border border-[#6E2A35] flex items-center gap-1.5 cursor-pointer"
                   >
-                    {t.studioCleanRevert}
+                    <X className="w-4 h-4" />
+                    <span>{t.magicCleanCancel}</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {studioCleanBusy && (
+            {magicBusy && (
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-[#FDE68A] font-medium">
-                    {t.studioCleanProgressTitle}: {studioCleanStage}
+                    {t.magicCleanStages[magicStageKey]}
                   </span>
-                  <span className="font-mono tabular-nums text-[#F5A524] font-semibold">
-                    {studioCleanProgress}%
+                  <span className="font-mono tabular-nums font-bold text-[#FCD34D]">
+                    {magicProgress}%
                   </span>
                 </div>
-                <div className="h-2 w-full rounded-full bg-[#1C222D] overflow-hidden">
+                <div className="h-2.5 w-full rounded-full bg-[#1C222D] overflow-hidden">
                   <div
-                    className="progress-shimmer h-full bg-gradient-to-r from-[#D97706] via-[#F5A524] to-[#FCD34D] transition-transform duration-150 origin-left"
-                    style={{ width: '100%', transform: `scaleX(${Math.max(0.05, studioCleanProgress / 100)})` }}
+                    className="progress-shimmer h-full bg-gradient-to-r from-[#D97706] via-[#F5A524] to-[#FDE047] transition-transform duration-150 origin-left"
+                    style={{ width: '100%', transform: `scaleX(${Math.max(0.04, magicProgress / 100)})` }}
                   />
                 </div>
               </div>
             )}
 
-            {studioCleanError && (
-              <div className="text-xs text-[#FCA5A5]">{studioCleanError}</div>
+            {magicError && (
+              <div className="text-xs text-[#FCA5A5]">{magicError}</div>
             )}
-
-            <p className="text-[11px] text-[#98A2B3]">{t.studioCleanHonestNote}</p>
           </div>
 
-          {/* Real Measured Noise-Floor & Loudness Stats Card */}
-          {noiseStats && (
-            <div className="rounded-xl bg-[#090C12]/90 border border-white/[0.08] p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#E4E7EC] flex items-center gap-1.5">
-                  <Activity className="w-3.5 h-3.5 text-[#4ADE80]" />
-                  <span>{t.noiseStatsTitle}</span>
-                </span>
-                <span className="text-xs font-mono tabular-nums font-bold text-[#4ADE80]">
-                  {t.noiseReducedLabel} {noiseStats.reductionDb.toFixed(1)} dB
-                </span>
+          {/* Magic Clean Honest Report Card */}
+          {magicReport && (
+            <MagicReportCard report={magicReport} t={t} />
+          )}
+
+          {/* Persistent HUGE GREEN Download Clean Voice Button */}
+          {readyExport && (
+            <div className="rounded-2xl bg-[#0D2216]/90 border border-[#22C55E]/55 p-4 sm:p-5 flex flex-col gap-3 shadow-[0_14px_38px_-18px_rgba(34,197,94,0.6)]">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-[#86EFAC] flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4.5 h-4.5 shrink-0" />
+                    <span className="truncate">{readyExport.fileName}</span>
+                  </div>
+                  <div className="text-xs font-mono text-[#9DD3B2] mt-0.5">
+                    {readyExport.format.toUpperCase()} · {formatBytes(readyExport.fileSizeBytes)}
+                  </div>
+                </div>
+
+                {/* Quick format switch to re-export as MP3 or WAV */}
+                {audioReady && (
+                  <div className="inline-flex p-0.5 rounded-lg bg-black/35 border border-white/[0.1] self-start sm:self-center">
+                    {(['mp3', 'wav'] as ExportFormat[]).map((fmt) => (
+                      <button
+                        key={fmt}
+                        type="button"
+                        disabled={exportState.status === 'rendering' || exportState.status === 'encoding'}
+                        onClick={() => {
+                          setQuickFormat(fmt);
+                          if (readyExport.format !== fmt) {
+                            void handleExport(fmt);
+                          }
+                        }}
+                        className={`min-h-[32px] px-3 rounded-md text-xs font-bold uppercase cursor-pointer transition-colors ${
+                          readyExport.format === fmt
+                            ? 'bg-[#22C55E] text-[#052E16]'
+                            : 'text-[#CBD5E1] hover:text-white'
+                        }`}
+                      >
+                        {fmt}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
-                  <div className="text-[11px] text-[#8592A6]">{t.noiseBeforeLabel}</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
-                    {noiseStats.beforeFloorDb.toFixed(1)} dBFS
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#0F2118]/70 border border-[#2F7A53]/50 px-3 py-2">
-                  <div className="text-[11px] text-[#9DD3B2]">{t.noiseAfterLabel}</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#4ADE80] mt-0.5">
-                    {noiseStats.afterFloorDb.toFixed(1)} dBFS
-                  </div>
-                </div>
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
-                  <div className="text-[11px] text-[#8592A6]">{t.lufsBeforeLabel}</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
-                    {noiseStats.beforeLufs.toFixed(1)} LUFS
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#261E11]/60 border border-[#F5A524]/35 px-3 py-2">
-                  <div className="text-[11px] text-[#FCD34D]">{t.lufsAfterLabel}</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#F5A524] mt-0.5">
-                    {noiseStats.afterLufs.toFixed(1)} LUFS
-                  </div>
-                </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <a
+                  href={readyExport.url}
+                  download={readyExport.fileName}
+                  type={readyExport.mimeType}
+                  className="studio-btn flex-1 min-h-[58px] px-6 rounded-xl font-extrabold text-base sm:text-lg bg-gradient-to-r from-[#22C55E] to-[#16A34A] hover:from-[#4ADE80] hover:to-[#22C55E] text-[#052E16] shadow-[0_12px_30px_-10px_rgba(34,197,94,0.8)] flex items-center justify-center gap-2.5 whitespace-nowrap"
+                >
+                  <Download className="w-5 h-5" />
+                  <span>
+                    {t.downloadCleanVoiceBtn} ({readyExport.format.toUpperCase()} · {formatBytes(readyExport.fileSizeBytes)})
+                  </span>
+                </a>
+                <a
+                  href={readyExport.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="studio-btn min-h-[54px] px-4 rounded-xl text-xs sm:text-sm font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-[#E4E7EC] border border-white/[0.14] flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>{t.openInNewTab}</span>
+                </a>
               </div>
+              <p className="text-[11px] text-[#9DD3B2]/85">{t.fallbackHint}</p>
             </div>
           )}
 
@@ -1768,9 +2178,20 @@ export default function App() {
                   {t.processedLabel}
                 </button>
               </div>
-              <span className="text-[11px] text-[#8592A6]">
-                {bypass ? t.bypassHintOriginal : t.bypassHintProcessed}
-              </span>
+              <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-[11px] text-[#8592A6]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[#CBD5E1]" title={t.loudnessMatchDesc}>
+                  <input
+                    type="checkbox"
+                    checked={loudnessMatchAB}
+                    onChange={(e) => setLoudnessMatchAB(e.target.checked)}
+                    className="accent-[#F5A524] w-3.5 h-3.5 rounded cursor-pointer"
+                  />
+                  <span className="font-semibold">{t.loudnessMatchLabel}</span>
+                </label>
+                <span>
+                  {bypass ? t.bypassHintOriginal : t.bypassHintProcessed}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -1785,98 +2206,286 @@ export default function App() {
           />
         </section>
 
-        {/* One-Tap Presets (horizontal snap scroll on mobile) */}
-        <PresetGrid
-          activePreset={activePreset}
-          t={t}
-          onSelectPreset={handleSelectPreset}
-        />
+        {/* Collapsed Advanced Settings Accordion (ALL existing power features intact inside) */}
+        <section id="advanced" className="scroll-mt-6 studio-card rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="w-full px-5 sm:px-6 py-4 sm:py-5 flex items-center justify-between gap-4 text-left hover:bg-white/[0.025] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-white/[0.05] border border-white/[0.1] flex items-center justify-center text-[#F5A524] shrink-0">
+                <SlidersHorizontal className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-base font-display font-bold text-[#F2F4F7]">
+                  {t.advancedSettingsTitle}
+                </div>
+                <p className="text-xs text-[#98A2B3] truncate">
+                  {t.advancedSettingsDesc}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 text-xs font-semibold text-[#F5A524]">
+              <span className="hidden sm:inline">
+                {advancedOpen ? t.advancedHideLabel : t.advancedShowLabel}
+              </span>
+              <ChevronDown
+                className={`w-5 h-5 transition-transform duration-200 ${advancedOpen ? 'rotate-180' : ''}`}
+              />
+            </div>
+          </button>
 
-        {/* Studio Processing Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-5 flex flex-col gap-6">
-            <CleanControls
-              noiseClean={settings.noiseClean}
-              lowCutHz={settings.lowCutHz}
-              deEsser={settings.deEsser}
-              compressor={settings.compressor}
-              outputGainDb={settings.outputGainDb}
-              t={t}
-              onChange={handleSettingChange}
-            />
-          </div>
+          {advancedOpen && (
+            <div className="px-4 sm:px-6 pb-6 pt-2 border-t border-white/[0.07] flex flex-col gap-6">
+              {/* Engine Mode Selector (Auto / Neural only / Studio only) */}
+              <div className="rounded-xl bg-[#0B0E14]/85 border border-white/[0.08] p-4 flex flex-col gap-3">
+                <div className="flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-[#F5A524]" />
+                  <h3 className="text-sm font-display font-bold text-[#F2F4F7]">
+                    {t.engineModeTitle}
+                  </h3>
+                </div>
+                <p className="text-xs text-[#98A2B3] leading-relaxed">
+                  {t.engineModeDesc}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'auto', label: t.engineModeAuto },
+                      { id: 'neural', label: t.engineModeNeural },
+                      { id: 'studio', label: t.engineModeStudio },
+                    ] as Array<{ id: CleanEngineMode; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={settings.cleanEngineMode === opt.id}
+                      onClick={() => handleSettingChange('cleanEngineMode', opt.id)}
+                      className={`studio-btn min-h-[44px] px-3 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
+                        settings.cleanEngineMode === opt.id
+                          ? 'bg-[#261E11] text-[#FCD34D] border-[#F5A524]/70'
+                          : 'bg-white/[0.04] text-[#CBD5E1] border-white/[0.08] hover:bg-white/[0.08]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          <div className="lg:col-span-7 flex flex-col gap-6">
-            <EqCard
-              eqBands={settings.eqBands}
-              eqPreset={settings.eqPreset}
-              t={t}
-              onSelectEqPreset={handleSelectEqPreset}
-              onBandChange={handleEqBandChange}
-            />
+              {/* Standalone 3-pass Studio Clean DSP Panel */}
+              <div className="rounded-xl bg-gradient-to-br from-[#231B10]/85 via-[#131720]/90 to-[#0D1017]/95 border border-[#F5A524]/35 p-4 flex flex-col gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-display font-bold text-[#F2F4F7]">
+                        {t.studioCleanBtn}
+                      </span>
+                      {studioCleanActive && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#4ADE80]">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {t.studioCleanActive}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#CBD5E1]/85 mt-0.5 leading-relaxed">
+                      {t.studioCleanDesc}
+                    </p>
+                  </div>
 
-            <SpaceCard
-              reverbMode={settings.reverbMode}
-              reverbMix={settings.reverbMix}
-              reverbDecay={settings.reverbDecay}
-              delayEnabled={settings.delayEnabled}
-              delayTime={settings.delayTime}
-              delayFeedback={settings.delayFeedback}
-              delayMix={settings.delayMix}
-              t={t}
-              onChange={handleSettingChange}
-            />
-          </div>
-        </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!audioReady || studioCleanBusy}
+                      onClick={() => void handleRunStudioClean()}
+                      className="studio-btn min-h-[46px] px-5 rounded-xl font-bold text-sm bg-gradient-to-r from-[#F5A524] to-[#FCD34D] hover:from-[#FBBF24] hover:to-[#FDE68A] text-[#090B10] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                    >
+                      {studioCleanBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-4 h-4" />
+                      )}
+                      <span>{t.studioCleanBtn}</span>
+                    </button>
+                    {studioCleanActive && !studioCleanBusy && (
+                      <button
+                        type="button"
+                        onClick={handleRevertStudioClean}
+                        className="studio-btn min-h-[46px] px-4 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.11] text-[#E4E7EC] border border-white/[0.12] cursor-pointer whitespace-nowrap"
+                      >
+                        {t.studioCleanRevert}
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-        {/* Offline Export Card */}
-        <ExportCard
-          loudnessProfile={settings.loudnessProfile}
-          hasAudio={audioReady}
-          exportState={exportState}
-          readyExport={readyExport}
-          isVideo={Boolean(fileMeta?.isVideo)}
-          detectedVideoFormat={detectedVideoFormat}
-          videoExportState={videoExportState}
-          readyVideoExport={readyVideoExport}
-          t={t}
-          onChangeLoudnessProfile={handleChangeLoudnessProfile}
-          onExport={handleExport}
-          onExportVideo={() => void handleExportVideo()}
-          onCancelVideoExport={handleCancelVideoExport}
-        />
+                {studioCleanBusy && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#FDE68A] font-medium">
+                        {t.studioCleanProgressTitle}: {studioCleanStage}
+                      </span>
+                      <span className="font-mono tabular-nums text-[#F5A524] font-semibold">
+                        {studioCleanProgress}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-[#1C222D] overflow-hidden">
+                      <div
+                        className="progress-shimmer h-full bg-gradient-to-r from-[#D97706] via-[#F5A524] to-[#FCD34D] transition-transform duration-150 origin-left"
+                        style={{ width: '100%', transform: `scaleX(${Math.max(0.05, studioCleanProgress / 100)})` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
-        {/* Mazeed Tools / More Tools Hub */}
-        <MoreToolsSection
-          activeTab={moreToolTab}
-          onTabChange={setMoreToolTab}
-          settings={settings}
-          duration={fileMeta?.duration ?? 0}
-          hasAudio={audioReady}
-          silenceRegions={silenceRegions}
-          bgMusicMeta={bgMusicMeta}
-          bgMusicError={bgMusicError}
-          customPresets={customPresets}
-          batchItems={batchItems}
-          batchProcessing={batchProcessing}
-          batchFormat={batchFormat}
-          transcriptCues={transcriptCues}
-          fillerCount={fillerRegions.length}
-          pwa={pwa}
-          t={t}
-          onChangeSetting={handleSettingChange}
-          onLoadBgMusic={handleLoadBgMusic}
-          onRemoveBgMusic={handleRemoveBgMusic}
-          onSaveCustomPreset={handleSaveCustomPreset}
-          onLoadCustomPreset={handleLoadCustomPreset}
-          onDeleteCustomPreset={handleDeleteCustomPreset}
-          onAddBatchFiles={handleAddBatchFiles}
-          onClearBatch={handleClearBatch}
-          onChangeBatchFormat={setBatchFormat}
-          onStartBatch={handleStartBatch}
-          onTranscriptChange={setTranscriptCues}
-          onNotify={showNotice}
-        />
+                {studioCleanError && (
+                  <div className="text-xs text-[#FCA5A5]">{studioCleanError}</div>
+                )}
+
+                <p className="text-[11px] text-[#98A2B3]">{t.studioCleanHonestNote}</p>
+              </div>
+
+              {/* Raw Measured Noise-Floor Stats */}
+              {noiseStats && (
+                <div className="rounded-xl bg-[#090C12]/90 border border-white/[0.08] p-4 flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#E4E7EC] flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-[#4ADE80]" />
+                      <span>{t.noiseStatsTitle}</span>
+                    </span>
+                    <span className="text-xs font-mono tabular-nums font-bold text-[#4ADE80]">
+                      {t.noiseReducedLabel} {noiseStats.reductionDb.toFixed(1)} dB
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
+                      <div className="text-[11px] text-[#8592A6]">{t.noiseBeforeLabel}</div>
+                      <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
+                        {noiseStats.beforeFloorDb.toFixed(1)} dBFS
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[#0F2118]/70 border border-[#2F7A53]/50 px-3 py-2">
+                      <div className="text-[11px] text-[#9DD3B2]">{t.reportNoiseFloorLabel}</div>
+                      <div className="font-mono tabular-nums font-semibold text-[#4ADE80] mt-0.5">
+                        {noiseStats.afterFloorMatchedDb.toFixed(1)} dBFS
+                      </div>
+                      <div className="text-[10px] font-mono tabular-nums text-[#7C8AA0] mt-0.5">
+                        {t.reportRawFloorLabel}: {noiseStats.afterFloorDb.toFixed(1)} dBFS
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
+                      <div className="text-[11px] text-[#8592A6]">{t.lufsBeforeLabel}</div>
+                      <div className="font-mono tabular-nums font-semibold text-[#E2E8F0] mt-0.5">
+                        {noiseStats.beforeLufs.toFixed(1)} LUFS
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-[#261E11]/60 border border-[#F5A524]/35 px-3 py-2">
+                      <div className="text-[11px] text-[#FCD34D]">{t.lufsAfterLabel}</div>
+                      <div className="font-mono tabular-nums font-semibold text-[#F5A524] mt-0.5">
+                        {noiseStats.afterLufs.toFixed(1)} LUFS
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* One-Tap Presets */}
+              <PresetGrid
+                activePreset={activePreset}
+                t={t}
+                onSelectPreset={handleSelectPreset}
+              />
+
+              {/* Studio Processing Grid */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-5 flex flex-col gap-6">
+                  <CleanControls
+                    noiseClean={settings.noiseClean}
+                    lowCutHz={settings.lowCutHz}
+                    deEsser={settings.deEsser}
+                    compressor={settings.compressor}
+                    outputGainDb={settings.outputGainDb}
+                    t={t}
+                    onChange={handleSettingChange}
+                  />
+                </div>
+
+                <div className="lg:col-span-7 flex flex-col gap-6">
+                  <EqCard
+                    eqBands={settings.eqBands}
+                    eqPreset={settings.eqPreset}
+                    t={t}
+                    onSelectEqPreset={handleSelectEqPreset}
+                    onBandChange={handleEqBandChange}
+                  />
+
+                  <SpaceCard
+                    reverbMode={settings.reverbMode}
+                    reverbMix={settings.reverbMix}
+                    reverbDecay={settings.reverbDecay}
+                    delayEnabled={settings.delayEnabled}
+                    delayTime={settings.delayTime}
+                    delayFeedback={settings.delayFeedback}
+                    delayMix={settings.delayMix}
+                    t={t}
+                    onChange={handleSettingChange}
+                  />
+                </div>
+              </div>
+
+              {/* Full Offline Export Card (5 Loudness Profiles + Video Export) */}
+              <ExportCard
+                loudnessProfile={settings.loudnessProfile}
+                hasAudio={audioReady}
+                exportState={exportState}
+                readyExport={readyExport}
+                isVideo={Boolean(fileMeta?.isVideo)}
+                detectedVideoFormat={detectedVideoFormat}
+                videoExportState={videoExportState}
+                readyVideoExport={readyVideoExport}
+                t={t}
+                onChangeLoudnessProfile={handleChangeLoudnessProfile}
+                onExport={handleExport}
+                onExportVideo={() => void handleExportVideo()}
+                onCancelVideoExport={handleCancelVideoExport}
+              />
+
+              {/* More Tools Hub */}
+              <MoreToolsSection
+                activeTab={moreToolTab}
+                onTabChange={setMoreToolTab}
+                settings={settings}
+                duration={fileMeta?.duration ?? 0}
+                hasAudio={audioReady}
+                silenceRegions={silenceRegions}
+                bgMusicMeta={bgMusicMeta}
+                bgMusicError={bgMusicError}
+                customPresets={customPresets}
+                batchItems={batchItems}
+                batchProcessing={batchProcessing}
+                batchFormat={batchFormat}
+                transcriptCues={transcriptCues}
+                fillerCount={fillerRegions.length}
+                pwa={pwa}
+                t={t}
+                onChangeSetting={handleSettingChange}
+                onLoadBgMusic={handleLoadBgMusic}
+                onRemoveBgMusic={handleRemoveBgMusic}
+                onSaveCustomPreset={handleSaveCustomPreset}
+                onLoadCustomPreset={handleLoadCustomPreset}
+                onDeleteCustomPreset={handleDeleteCustomPreset}
+                onAddBatchFiles={handleAddBatchFiles}
+                onClearBatch={handleClearBatch}
+                onChangeBatchFormat={setBatchFormat}
+                onStartBatch={handleStartBatch}
+                onTranscriptChange={setTranscriptCues}
+                onNotify={showNotice}
+              />
+            </div>
+          )}
+        </section>
 
         {/* Bilingual Guide Section */}
         <GuideSection t={t} />
@@ -1901,6 +2510,14 @@ export default function App() {
         t={t}
         onTogglePlay={handleTogglePlay}
         onToggleBypass={handleToggleBypass}
+      />
+
+      {/* Accessible Record & Mic Check Modal */}
+      <MicCheckRecorder
+        open={micModalOpen}
+        t={t}
+        onClose={() => setMicModalOpen(false)}
+        onUseRecording={(file) => void handleLoadFile(file)}
       />
     </div>
   );
